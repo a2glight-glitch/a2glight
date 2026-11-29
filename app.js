@@ -31,8 +31,10 @@ const compact = (n) => new Intl.NumberFormat('fr-FR', { notation: 'compact', max
 const NATURES_FRAIS = { TRANSPORT: 'Transport', MANUTENTION: 'Manutention', DOUANE: 'Douane', AUTRE: 'Autre' };
 const CATEGORIES = { SALAIRE: 'Salaire', TRANSPORT: 'Transport (général)', LOYER: 'Loyer', ELECTRICITE_EAU: 'Électricité / eau', CARBURANT: 'Carburant', TELEPHONE: 'Téléphone / internet', ENTRETIEN: 'Entretien / réparation', TAXES: 'Taxes / impôts', AUTRE: 'Autre', ACHAT_NON_STOCKE: 'Achats non stockés', FRAIS_APPROCHE: 'Frais d\'approche non répartis', PERTE_CAISSE: 'Pertes de caisse validées' };
 const TYPES_FILIALE = { GAZ: 'Gaz', GROS: 'Gros', DETAIL: 'Détail', AUTRE: 'Autre activité', MOBILE_MONEY: 'Mobile money', TIERS: 'Comptes tiers' };
-const STATUTS_POINT = { A_VALIDER: 'À valider', OK: 'OK', INVESTIGATION: 'En investigation', EXPLIQUE: 'Expliqué', PERTE: 'Perte validée', EXCEDENT: 'Excédent validé' };
-const TYPES_FOND = { APPORT: 'Apport', RETRAIT: 'Retrait', PERTE: 'Perte validée', EXCEDENT: 'Excédent validé', MARGE_CREDIT: 'Marge sur crédit', DEPENSE: 'Dépense payée par les comptes' };
+const STATUTS_CAISSE = { A_VALIDER: 'À valider', VALIDE: 'Validé', INVESTIGATION: 'En enquête', EXPLIQUE: 'Écart expliqué', RETENUE: 'Retenue sur salaire', PERTE: 'Perte du groupe', COMPENSE: 'Excédent compensé', EXCEDENT: 'Excédent du groupe' };
+const FINALES = ['PERTE', 'EXCEDENT', 'RETENUE', 'COMPENSE'];
+const STATUTS_POINT = { A_VALIDER: 'À valider', OK: 'OK', INVESTIGATION: 'En investigation', EXPLIQUE: 'Expliqué', RETENUE: 'Retenue sur salaire', PERTE: 'Perte validée', COMPENSE: 'Excédent compensé', EXCEDENT: 'Excédent validé' };
+const TYPES_FOND = { APPORT: 'Apport', RETRAIT: 'Retrait', PERTE: 'Perte validée', EXCEDENT: 'Excédent validé', MARGE_CREDIT: 'Marge sur crédit', DEPENSE: 'Dépense payée par les comptes', RETENUE: 'Manquant retenu sur salaire', COMPENSATION: 'Excédent compensé' };
 // Couleurs des activités (ordre fixe des filiales, validé pour le daltonisme) — la couleur suit la filiale, jamais son rang
 const COULEURS_SERIES = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'];
 
@@ -66,13 +68,17 @@ const idb = {
 
 // ---------- État ----------
 const CLES_DONNEES = ['filiales', 'articles', 'stocks', 'clients', 'fournisseurs', 'commandes', 'receptions', 'depenses', 'livraisons',
-  'comptesMM', 'fonds', 'points', 'achatsCredit', 'commissions', 'fondMouvements', 'tiers', 'tiersMouvements'];
-const videPour = (k) => (k === 'fonds' ? {} : []);
+  'comptesMM', 'fonds', 'points', 'achatsCredit', 'commissions', 'fondMouvements', 'tiers', 'tiersMouvements',
+  'caisse', 'pointsCaisse', 'caisses', 'parametresCaisse', 'mesEcarts'];
+const videPour = (k) => (k === 'fonds' || k === 'caisse' ? {} : k === 'parametresCaisse' ? { fond_caisse: 0, remise: 'TOTALE', paiement_mobile: [] } : k === 'mesEcarts' ? { solde_a_retenir: 0, ecarts: [], fiches: [] } : []);
 const S = {
   session: null, file: [], derniereSynchro: null, synchroEnCours: false, erreurSynchro: '',
   filiales: [], articles: [], stocks: [], clients: [], fournisseurs: [], commandes: [], receptions: [], depenses: [], livraisons: [],
   comptesMM: [], fonds: {}, points: [], achatsCredit: [], commissions: [], fondMouvements: [], tiers: [], tiersMouvements: [], tiersChoisi: '', releve: null,
-  filialeChoisie: '', vue: 'vente', sous: { stock: 'liste', achats: 'reception' },
+  caisse: {}, pointsCaisse: [], caisses: [], parametresCaisse: { fond_caisse: 0, remise: 'TOTALE', paiement_mobile: [] }, paiement: 'ESPECES',
+  mesEcarts: { solde_a_retenir: 0, ecarts: [], fiches: [] }, regul: null, bulletin: null,
+  ecarts: { periode: 'mois', data: null, chargement: false, erreur: '', ouvert: '', fiche: '' },
+  filialeChoisie: '', vue: 'vente', sous: { stock: 'liste', achats: 'reception', caisse: 'ma' },
   panier: [], rec: null, cmd: null, trf: null, editPrix: null,
   utilisateurs: null, editionUtilisateur: null,
   tb: { periode: 'mois', debut: '', fin: '', filiale: '*', data: null, chargement: false, erreur: '' }
@@ -220,6 +226,7 @@ function appliquerLocalement(op) {
           if (sv) sv.vides = (sv.vides || 0) + l.quantite;
         }
       });
+      ajouterVenteCaisse(op);
       if (d.livrer && !S.livraisons.find((l) => l.id === 'L-' + d.id)) {
         const c = client(d.client_id) || {};
         S.livraisons.push({ id: 'L-' + d.id, filiale_id: f, vente_id: d.id, client_id: d.client_id, client_nom: c.nom || 'Client comptoir', telephone: c.telephone || '', adresse: d.adresse || c.adresse || '', statut: 'A_LIVRER', date_vente: op.date, total: d.total, local: true });
@@ -265,6 +272,19 @@ function appliquerLocalement(op) {
       if (!S.depenses.find((x) => x.id === d.id)) {
         S.depenses.push({ id: d.id, filiale_id: f, date: op.date, categorie: d.categorie, libelle: d.libelle, beneficiaire: d.beneficiaire, montant: d.montant, local: true });
         if (typeFiliale(f) === 'MOBILE_MONEY') S.fonds[f] = (S.fonds[f] || 0) - d.montant; // payée avec l'argent des comptes
+        if (d.caisse && caisseDe(f) && !caisseDe(f).depenses.find((x) => x.id === d.id)) caisseDe(f).depenses.push({ id: d.id, date: op.date, libelle: d.libelle || CATEGORIES[d.categorie], montant: d.montant, local: true });
+      }
+      break;
+    case 'POINT_CAISSE':
+      if (!S.pointsCaisse.find((x) => x.id === d.id)) {
+        const c = contenuCaisse(f);
+        const auto = role() === 'admin';
+        const ecart = arr(d.compte - c.attendu);
+        const remis = calculRemis(d.compte, d.remis);
+        S.pointsCaisse.push({ id: d.id, filiale_id: f, caissier: user().login, caissier_nom: user().nom, date: op.date, depuis: c.depuis, report: c.report, ventes_especes: c.especes, ventes_mobile: c.mobile,
+          depenses: c.depenses, attendu: c.attendu, compte: d.compte, ecart, remis, garde: arr(d.compte - remis), nb_ventes: c.nb, commentaire: d.commentaire,
+          statut: auto ? (ecart < -0.005 ? 'PERTE' : ecart > 0.005 ? 'EXCEDENT' : 'VALIDE') : 'A_VALIDER', local: true });
+        S.caisse[f] = { report: arr(d.compte - remis), depuis: op.date, ventes: [], depenses: [] };
       }
       break;
     case 'POINT':
@@ -356,6 +376,7 @@ function toast(msg, erreur) {
 const VUES = {
   tableau: { nom: 'Tableau', ico: '📊', roles: ['admin', 'gestionnaire'], genres: ['stock', 'mm', 'tiers'] },
   vente: { nom: 'Vente', ico: '🛒', roles: ['admin', 'gestionnaire', 'vendeur'], genres: ['stock'] },
+  caisse: { nom: 'Caisse', ico: '💰', roles: ['admin', 'gestionnaire', 'vendeur'], genres: ['stock'] },
   stock: { nom: 'Stock', ico: '📦', roles: ['admin', 'gestionnaire', 'vendeur', 'livreur'], genres: ['stock'] },
   achats: { nom: 'Achats', ico: '🚚', roles: ['admin', 'gestionnaire'], genres: ['stock'] },
   point: { nom: 'Point', ico: '🧮', roles: ['admin', 'gestionnaire'], genres: ['mm'] },
@@ -411,13 +432,14 @@ function rafraichirVue(complet) {
   if (!c) return;
   if (!complet && document.activeElement && c.contains(document.activeElement) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) { majListes(); return; }
   if (document.activeElement && c.contains(document.activeElement)) document.activeElement.blur();
-  const rendus = { point: vuePoint, credit: vueCredit, fond: vueFond, tiers: vueTiers, tableau: vueTableau, vente: vueVente, stock: vueStock, achats: vueAchats, depenses: vueDepenses, livraisons: vueLivraisons, plus: vuePlus };
+  const rendus = { caisse: vueCaisse, point: vuePoint, credit: vueCredit, fond: vueFond, tiers: vueTiers, tableau: vueTableau, vente: vueVente, stock: vueStock, achats: vueAchats, depenses: vueDepenses, livraisons: vueLivraisons, plus: vuePlus };
   c.innerHTML = rendus[S.vue]();
   majListes();
 }
 
 function majListes() {
   if (S.vue === 'point') majResumePoint();
+  if (S.vue === 'caisse') majResumeCaisse();
   if (S.vue === 'tableau') dessinerGraphe();
   if (S.vue === 'vente') { majRecherche('rech-vente', 'liste-vente', 'vente'); majPanier(); }
   if (S.vue === 'stock' && S.sous.stock === 'liste') majListeStock();
@@ -619,6 +641,7 @@ function detailActivite(x, d, ouvert) {
     <summary><b>${puce(x.filiale_id)}${esc(x.filiale_nom)}</b> · résultat <b class="${x.resultat >= 0 ? 'positif' : 'negatif'}">${argent(x.resultat)}</b>${nbAlertes ? ' · ⚠️ ' + nbAlertes : ''}</summary>
     <table class="tableau" style="margin-top:8px">
       <tr><td>Chiffre d'affaires (${x.nb_ventes} ventes)</td><td>${argent(x.chiffre_affaires)}</td></tr>
+      ${Object.entries(x.produits || {}).map(([k, v]) => `<tr class="sous"><td>dont ${esc((LIBELLES_PRODUITS[k] || k).toLowerCase())}</td><td>${argent(v)}</td></tr>`).join('')}
       <tr><td>Coût des marchandises vendues</td><td>− ${argent(x.cout_ventes)}</td></tr>
       <tr class="fort"><td>Marge brute</td><td>${argent(x.marge_brute)}</td></tr>
       <tr><td>Dépenses</td><td>− ${argent(x.total_depenses)}</td></tr>
@@ -632,12 +655,14 @@ function detailActivite(x, d, ouvert) {
     ${al.ruptures.length ? `<div class="alerte" style="margin-top:6px">⛔ Rupture : ${al.ruptures.map(esc).join(', ')}</div>` : ''}
     ${al.stock_bas.length ? `<div style="margin-top:6px;color:var(--orange);font-size:13px">⚠️ Stock bas : ${al.stock_bas.map(esc).join(', ')}</div>` : ''}
     ${(al.bouteilles || []).length ? `<table class="tableau" style="margin-top:6px"><tr class="sous"><td><b>Bouteilles</b></td><td><b>pleines · vides</b></td></tr>${al.bouteilles.map((b) => `<tr class="sous"><td>${esc(b.designation)}</td><td>${qte(b.pleines)} · ${qte(b.vides)}</td></tr>`).join('')}</table>` : ''}
+    ${(al.extra || {}).caisses_a_valider ? `<div class="alerte" style="margin-top:6px">💰 ${al.extra.caisses_a_valider} point(s) de caisse à valider</div>` : ''}
+    ${(al.extra || {}).caisses_investigation ? `<div style="margin-top:6px;color:var(--orange);font-size:13px">🔎 ${al.extra.caisses_investigation} point(s) de caisse en enquête</div>` : ''}
     ${al.livraisons_en_attente ? `<div class="mini" style="margin-top:6px">📍 ${al.livraisons_en_attente} livraison(s) en attente</div>` : ''}
     ${al.anomalies ? `<div class="alerte" style="margin-top:6px">⚠️ ${al.anomalies} anomalie(s) à vérifier dans le Google Sheet (onglet Anomalies)</div>` : ''}
   </details>`;
 }
 
-const LIBELLES_PRODUITS = { COMMISSION: 'Commissions', MARGE_CREDIT: 'Marges sur achats de crédit', EXCEDENT: 'Excédents de caisse validés', FRAIS_TIERS: 'Frais de service des tiers' };
+const LIBELLES_PRODUITS = { EXCEDENT_CAISSE: 'Excédents de caisse', COMMISSION: 'Commissions', MARGE_CREDIT: 'Marges sur achats de crédit', EXCEDENT: 'Excédents de caisse validés', FRAIS_TIERS: 'Frais de service des tiers' };
 
 function detailSansStock(x, al, cats, ouvert) {
   const e = al.extra || {};
@@ -749,7 +774,7 @@ document.addEventListener('pointerdown', (ev) => { if (S.vue === 'tableau') info
 const comptesActifs = (f = filialeActive()) => S.comptesMM.filter((c) => c.filiale_id === f && c.actif !== false).sort((a, b) => a.ordre - b.ordre);
 const badgeEcart = (e) => (Math.abs(e) < 0.005 ? '<span class="etat A_LIVRER">✔ Juste</span>'
   : e > 0 ? `<span class="etat EN_ATTENTE">Excédent +${argent(e)}</span>` : `<span class="etat ERREUR">Manquant −${argent(-e)}</span>`);
-const classeStatut = (s) => ({ A_VALIDER: 'EN_ATTENTE', OK: 'A_LIVRER', EXPLIQUE: 'A_LIVRER', INVESTIGATION: 'EN_ATTENTE', PERTE: 'ERREUR', EXCEDENT: 'A_LIVRER' }[s] || '');
+const classeStatut = (s) => ({ A_VALIDER: 'EN_ATTENTE', OK: 'A_LIVRER', VALIDE: 'A_LIVRER', EXPLIQUE: 'A_LIVRER', INVESTIGATION: 'EN_ATTENTE', PERTE: 'ERREUR', EXCEDENT: 'A_LIVRER', RETENUE: 'ERREUR', COMPENSE: 'A_LIVRER' }[s] || '');
 
 function vuePoint() {
   const f = filialeActive();
@@ -775,8 +800,8 @@ function vuePoint() {
 
 function cartePoint(p) {
   const admin = role() === 'admin';
-  const decidable = admin && !p.local && p.statut !== 'PERTE' && p.statut !== 'EXCEDENT';
-  const options = ['OK', 'INVESTIGATION', 'EXPLIQUE'].concat(p.ecart < -0.005 ? ['PERTE'] : []).concat(p.ecart > 0.005 ? ['EXCEDENT'] : []);
+  const decidable = admin && !p.local && !FINALES.includes(p.statut);
+  const options = ['OK', 'INVESTIGATION', 'EXPLIQUE'].concat(p.ecart < -0.005 ? ['RETENUE', 'PERTE'] : []).concat(p.ecart > 0.005 ? ['COMPENSE', 'EXCEDENT'] : []);
   const soldes = Object.entries(p.soldes || {}).map(([k, v]) => `${esc((compteMM(k) || {}).nom || k)} ${argent(v)}`).join(' · ');
   return `<div class="carte" style="margin:0">
     <div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><div class="titre">${dateCourte(p.date)}</div><span class="etat ${classeStatut(p.statut)}">${esc(STATUTS_POINT[p.statut] || p.statut)}</span></div>
@@ -829,12 +854,375 @@ async function validerPoint(id) {
   const decision = document.querySelector(`[data-decision="${id}"]`).value;
   const note = document.querySelector(`[data-note-point="${id}"]`).value.trim();
   const p = S.points.find((x) => x.id === id);
-  if ((decision === 'PERTE' || decision === 'EXCEDENT') && !window.confirm(`${decision === 'PERTE' ? 'Valider la perte' : 'Valider l\'excédent'} de ${argent(Math.abs(p.ecart))} ?\nLe fond de roulement va ${decision === 'PERTE' ? 'baisser' : 'monter'} du même montant. Cette décision est définitive.`)) return;
+  const msgMM = { PERTE: 'Valider la perte', EXCEDENT: 'Valider l\'excédent', RETENUE: 'Retenir le manquant sur le salaire de ' + (p.utilisateur || ''), COMPENSE: 'Compenser l\'excédent avec ce que doit ' + (p.utilisateur || '') }[decision];
+  if (msgMM && !window.confirm(`${msgMM} : ${argent(Math.abs(p.ecart))} ?\nLe fond de roulement va ${p.ecart < 0 ? 'baisser' : 'monter'} du même montant. Cette décision est définitive.`)) return;
   try {
     await apiConnecte({ action: 'validerPoint', data: { point_id: id, decision, note } });
     toast('Décision enregistrée ✔');
     await synchroniser();
   } catch (e) { toast(messageReseau(e), true); }
+}
+
+
+// ---------- Caisse espèces (point de caisse des filiales à stock) ----------
+// Une caisse par personne et par filiale : gardé au dernier point + ventes en espèces − dépenses payées avec la caisse
+const aUneCaisse = (f) => role() !== 'livreur' && genreFiliale(f) === 'stock';
+function caisseDe(f) {
+  if (!f || !aUneCaisse(f)) return null;
+  if (!S.caisse[f]) S.caisse[f] = { report: 0, depuis: '', ventes: [], depenses: [] };
+  return S.caisse[f];
+}
+
+function ajouterVenteCaisse(op) {
+  const d = op.data;
+  if (d.point_caisse) {
+    // Vente oubliée : l'argent était déjà dans la caisse comptée à ce point
+    const p = S.pointsCaisse.find((x) => x.id === d.point_caisse);
+    if (p && !(p.regul_local || []).includes(d.id)) {
+      p.regul_local = (p.regul_local || []).concat(d.id);
+      p.attendu = arr(p.attendu + d.total); p.ventes_especes = arr(p.ventes_especes + d.total); p.ecart = arr(p.compte - p.attendu); p.nb_ventes += 1; p.regularise = arr((p.regularise || 0) + d.total);
+    }
+    return;
+  }
+  const c = caisseDe(d.filiale_id);
+  if (!c || c.ventes.find((v) => v.id === d.id)) return;
+  c.ventes.push({ id: d.id, date: op.date, client_nom: (client(d.client_id) || {}).nom || 'Client comptoir', total: d.total, paiement: d.paiement || 'ESPECES',
+    articles: d.lignes.map((l) => ((article(l.article_id) || {}).designation || l.article_id) + ' × ' + qte(l.quantite)).join(', '), local: true });
+}
+
+function contenuCaisse(f) {
+  const c = caisseDe(f) || { report: 0, depuis: '', ventes: [], depenses: [] };
+  const especes = arr(c.ventes.reduce((t, v) => (v.paiement === 'MOBILE' ? t : t + Number(v.total || 0)), 0));
+  const mobile = arr(c.ventes.reduce((t, v) => (v.paiement === 'MOBILE' ? t + Number(v.total || 0) : t), 0));
+  const depenses = arr(c.depenses.reduce((t, x) => t + Number(x.montant || 0), 0));
+  return { report: Number(c.report) || 0, depuis: c.depuis, especes, mobile, depenses, attendu: arr((Number(c.report) || 0) + especes - depenses), nb: c.ventes.length, ventes: c.ventes, listeDepenses: c.depenses };
+}
+
+// Montant remis à l'administrateur selon les réglages : tout sauf le fond gardé, ou le montant choisi par la personne
+function calculRemis(compte, saisi) {
+  const p = S.parametresCaisse || { fond_caisse: 0, remise: 'TOTALE' };
+  const defaut = Math.max(compte - (Number(p.fond_caisse) || 0), 0);
+  if (p.remise !== 'LIBRE' || saisi === undefined || saisi === null || saisi === '') return arr(defaut);
+  return arr(Number(saisi));
+}
+
+function vueCaisse() {
+  const admin = role() === 'admin';
+  if (!admin) S.sous.caisse = 'ma';
+  const onglets = admin ? ongletsSous('caisse', [['ma', 'Ma caisse'], ['toutes', 'Toutes les caisses'], ['ecarts', 'Écarts & paie'], ['reglages', 'Réglages']]) : '';
+  const sous = { ma: vueMaCaisse, toutes: vueToutesCaisses, ecarts: vueEcarts, reglages: vueReglagesCaisse }[S.sous.caisse] || vueMaCaisse;
+  return onglets + sous();
+}
+
+function vueMaCaisse() {
+  const f = filialeActive();
+  const c = contenuCaisse(f);
+  const p = S.parametresCaisse;
+  const admin = role() === 'admin';
+  const ventes = c.ventes.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  const mesPoints = S.pointsCaisse.filter((x) => x.filiale_id === f && x.caissier === user().login).sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 15);
+  return `
+    <h2>Ma caisse · ${esc(nomFiliale(f))}</h2>
+    <div class="carte">
+      <div class="mini">${c.depuis ? 'Depuis le dernier point du ' + dateCourte(c.depuis) : 'Aucun point de caisse pour l\'instant'}</div>
+      <table class="tableau" style="margin-top:6px">
+        ${c.report ? `<tr><td>Gardé en caisse au dernier point</td><td>${argent(c.report)}</td></tr>` : ''}
+        <tr><td>Ventes en espèces (${c.ventes.filter((v) => v.paiement !== 'MOBILE').length})</td><td>${argent(c.especes)}</td></tr>
+        ${c.depenses ? `<tr><td>Dépenses payées avec la caisse</td><td>− ${argent(c.depenses)}</td></tr>` : ''}
+        <tr class="fort"><td>Espèces attendues</td><td>${argent(c.attendu)}</td></tr>
+      </table>
+      ${c.mobile ? `<div class="mini" style="margin-top:6px">📱 Ventes payées par mobile money : <b>${argent(c.mobile)}</b> (pas dans la caisse)</div>` : ''}
+    </div>
+    <form id="form-caisse" class="carte">
+      <div class="titre" style="margin-bottom:6px">Faire le point</div>
+      <label>Espèces comptées maintenant</label>
+      <input name="compte" type="number" inputmode="decimal" min="0" step="any" data-champ="caisse" required>
+      ${p.remise === 'LIBRE' ? `<label>Montant remis à l'administrateur</label>
+      <input name="remis" type="number" inputmode="decimal" min="0" step="any" data-champ="caisse" placeholder="Par défaut : tout${p.fond_caisse ? ' sauf ' + argent(p.fond_caisse) : ''}">` : ''}
+      <input name="commentaire" placeholder="Commentaire (ex. billet douteux, monnaie due…)">
+      <div id="resume-caisse" class="carte" style="margin:4px 0 10px"></div>
+      <button class="primaire" type="submit">${admin ? 'Enregistrer le point' : 'Envoyer le point à l\'administrateur'}</button>
+      <p class="mini">${admin ? 'Votre point est validé d\'office ; un écart est enregistré directement en perte ou en excédent.' : 'L\'administrateur valide le point quand il reçoit l\'argent. Votre caisse repart alors de zéro'}${!admin && p.fond_caisse ? ' (en gardant ' + argent(p.fond_caisse) + ' pour la monnaie)' : !admin ? '' : ''}${admin ? '' : '.'}</p>
+    </form>
+    <h3>Ventes depuis le dernier point (${c.nb})</h3>
+    <div class="liste">${ventes.map((v) => `<div class="element" data-action="voir-vente" data-id="${esc(v.id)}" style="cursor:pointer"><div>
+        <div class="titre">${heure(v.date)} · ${esc(v.client_nom)}</div>
+        <div class="sous">${new Date(v.date).toDateString() === new Date().toDateString() ? 'aujourd\'hui' : jourCourt(v.date)}${v.local ? ' · pas encore envoyée' : ''}</div>
+        <div class="mini" id="art-${esc(v.id)}" hidden>${esc(v.articles || '')}</div></div>
+        <span style="text-align:right"><b>${argent(v.total)}</b><br><span class="mini">${v.paiement === 'MOBILE' ? '📱 mobile' : '💵 espèces'}</span></span></div>`).join('') || '<div class="vide">Aucune vente depuis le dernier point</div>'}</div>
+    ${c.listeDepenses.length ? `<h3>Dépenses payées avec la caisse</h3><div class="liste">${c.listeDepenses.map((x) => `<div class="element"><div><div class="titre">${esc(x.libelle || '')}</div><div class="sous">${dateCourte(x.date)}${x.local ? ' · pas encore envoyée' : ''}</div></div><b>− ${argent(x.montant)}</b></div>`).join('')}</div>` : ''}
+    <h3>Mes points de caisse</h3>
+    ${S.mesEcarts.solde_a_retenir > 0.005 ? `<div class="alerte" style="margin-bottom:8px">À retenir sur votre salaire : <b>${argent(S.mesEcarts.solde_a_retenir)}</b> (détail dans Plus)</div>` : ''}
+    <div class="liste">${mesPoints.map((x) => carteCaisse(x, false)).join('') || '<div class="vide">Aucun point pour l\'instant</div>'}</div>`;
+}
+
+function majResumeCaisse() {
+  const z = $('#resume-caisse');
+  const form = $('#form-caisse');
+  if (!z || !form) return;
+  const c = contenuCaisse(filialeActive());
+  const saisi = form.compte.value;
+  if (saisi === '') { z.innerHTML = `<div class="mini">Comptez vos billets et pièces puis tapez le montant. Attendu : <b>${argent(c.attendu)}</b></div>`; return; }
+  const compte = nombre(saisi);
+  const remis = calculRemis(compte, form.remis ? form.remis.value : '');
+  const horsLimite = remis < 0 || remis > compte;
+  z.innerHTML = `<table class="tableau">
+    <tr><td>Espèces comptées</td><td>${argent(compte)}</td></tr>
+    <tr><td>Espèces attendues</td><td>${argent(c.attendu)}</td></tr>
+    <tr class="fort"><td>Écart</td><td>${badgeEcart(arr(compte - c.attendu))}</td></tr>
+    <tr><td>Remis à l'administrateur</td><td>${horsLimite ? '<span class="negatif">entre 0 et le montant compté</span>' : argent(remis)}</td></tr>
+    <tr><td>Reste dans la caisse</td><td>${horsLimite ? '—' : argent(compte - remis)}</td></tr></table>`;
+}
+
+async function enregistrerPointCaisse(form) {
+  const f = filialeActive();
+  if (form.compte.value === '') { toast('Tapez le montant compté', true); return; }
+  const compte = nombre(form.compte.value);
+  if (!(compte >= 0)) { toast('Montant compté invalide', true); return; }
+  const saisi = form.remis ? form.remis.value : '';
+  const remis = calculRemis(compte, saisi);
+  if (remis < 0 || remis > compte) { toast('Le montant remis doit être entre 0 et le montant compté', true); return; }
+  const ecart = arr(compte - contenuCaisse(f).attendu);
+  const data = { id: nouvelId('PC'), filiale_id: f, compte, commentaire: form.commentaire.value.trim() };
+  if (S.parametresCaisse.remise === 'LIBRE') data.remis = remis;
+  await mettreEnFile('POINT_CAISSE', data);
+  toast('Point de caisse enregistré · ' + (Math.abs(ecart) < 0.005 ? 'caisse juste ✔' : ecart > 0 ? 'excédent ' + argent(ecart) : 'manquant ' + argent(-ecart)) + ' · remis ' + argent(remis));
+  rafraichirVue(true);
+}
+
+function carteCaisse(p, avecNom) {
+  const admin = role() === 'admin';
+  const decidable = admin && avecNom && !p.local && !FINALES.includes(p.statut); // décisions dans « Toutes les caisses »
+  const options = ['VALIDE', 'INVESTIGATION', 'EXPLIQUE'].concat(p.ecart < -0.005 ? ['RETENUE', 'PERTE'] : []).concat(p.ecart > 0.005 ? ['COMPENSE', 'EXCEDENT'] : []);
+  const regularisable = !p.local && (p.statut === 'A_VALIDER' || p.statut === 'INVESTIGATION') && p.ecart > 0.005 && (admin || p.caissier === user().login);
+  const defaut = p.statut === 'A_VALIDER' ? (Math.abs(p.ecart) < 0.005 ? 'VALIDE' : 'INVESTIGATION') : p.statut;
+  const classe = classeStatut(p.statut);
+  return `<div class="carte" style="margin:0">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center"><div class="titre">${avecNom ? esc(p.caissier_nom || p.caissier) + ' · ' : ''}${dateCourte(p.date)}</div><span class="etat ${classe}">${esc(STATUTS_CAISSE[p.statut] || p.statut)}</span></div>
+    <div class="sous">${avecNom ? esc(nomFiliale(p.filiale_id)) + ' · ' : ''}compté ${argent(p.compte)} · attendu ${argent(p.attendu)}${p.local ? ' · pas encore envoyé' : ''}</div>
+    <div style="margin:6px 0">${badgeEcart(p.ecart)}</div>
+    <div class="mini">${p.nb_ventes} vente(s) · espèces ${argent(p.ventes_especes)}${p.ventes_mobile ? ' · mobile ' + argent(p.ventes_mobile) : ''}${p.depenses ? ' · dépenses − ' + argent(p.depenses) : ''}${p.report ? ' · gardé avant ' + argent(p.report) : ''}</div>
+    <div class="mini">Remis <b>${argent(p.remis)}</b>${p.garde ? ' · gardé en caisse ' + argent(p.garde) : ''}</div>
+    ${p.regularise ? `<div class="mini">🧾 Ventes oubliées rattachées : ${argent(p.regularise)}</div>` : ''}
+    ${p.commentaire ? `<div class="mini">💬 ${esc(p.commentaire)}</div>` : ''}
+    ${p.decision_note ? `<div class="mini">Décision : ${esc(p.decision_note)}${p.valide_par ? ' (' + esc(p.valide_par) + ')' : ''}</div>` : ''}
+    ${decidable ? `<div class="grille2" style="margin-top:8px">
+      <select data-decision-caisse="${esc(p.id)}">${options.map((o) => `<option value="${o}" ${o === defaut ? 'selected' : ''}>${STATUTS_CAISSE[o]}</option>`).join('')}</select>
+      <input data-note-caisse="${esc(p.id)}" placeholder="Note (argent reçu, origine de l'écart…)" value="${esc(p.decision_note || '')}"></div>
+      <button class="petit ok" style="width:100%" data-action="valider-caisse" data-id="${esc(p.id)}">Valider la décision</button>` : ''}
+    ${regularisable ? `<button class="petit" style="width:100%;margin-top:6px" data-action="vente-oubliee" data-id="${esc(p.id)}">🧾 Excédent = vente oubliée ? L'enregistrer</button>` : ''}
+  </div>`;
+}
+
+function vueToutesCaisses() {
+  const caisses = S.caisses.slice().sort((a, b) => nomFiliale(a.filiale_id).localeCompare(nomFiliale(b.filiale_id), 'fr') || String(a.caissier_nom).localeCompare(String(b.caissier_nom), 'fr'));
+  const total = arr(caisses.reduce((t, c) => t + c.attendu, 0));
+  const aValider = S.pointsCaisse.filter((p) => p.statut === 'A_VALIDER' || p.statut === 'INVESTIGATION').sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const aRecevoir = arr(S.pointsCaisse.filter((p) => p.statut === 'A_VALIDER').reduce((t, p) => t + p.remis, 0));
+  const recents = S.pointsCaisse.filter((p) => p.statut !== 'A_VALIDER' && p.statut !== 'INVESTIGATION').sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 20);
+  const filiales = [...new Set(caisses.map((c) => c.filiale_id))];
+  return `
+    <h2>Toutes les caisses</h2>
+    <div class="grille2">
+      <div class="carte"><div class="mini">Espèces dans les caisses</div><div style="font-size:22px;font-weight:700">${argent(total)}</div><div class="mini">attendu, d'après les ventes</div></div>
+      <div class="carte"><div class="mini">Remises à recevoir</div><div style="font-size:22px;font-weight:700">${argent(aRecevoir)}</div><div class="mini">${S.pointsCaisse.filter((p) => p.statut === 'A_VALIDER').length} point(s) à valider</div></div>
+    </div>
+    ${filiales.length ? `<div class="carte"><table class="tableau">
+      <tr class="sous"><td><b>Personne</b></td><td><b>Dans la caisse</b></td></tr>
+      ${filiales.map((f) => `<tr><td colspan="2"><b>${esc(nomFiliale(f))}</b></td></tr>` + caisses.filter((c) => c.filiale_id === f).map((c) => `<tr><td>${esc(c.caissier_nom)}<div class="mini">${c.nb_ventes} vente(s)${c.mobile ? ' · mobile ' + argent(c.mobile) : ''}${c.depuis ? ' · dernier point ' + jourCourt(c.depuis) : ''}</div></td><td>${argent(c.attendu)}</td></tr>`).join('')).join('')}
+      <tr class="fort"><td>Total</td><td>${argent(total)}</td></tr></table>
+      <div class="mini" style="margin-top:6px">Mis à jour à chaque synchronisation. Une caisse apparaît dès qu'une vente y est enregistrée.</div></div>` : '<div class="vide">Aucune caisse ouverte pour l\'instant</div>'}
+    <h3>Points à valider (${aValider.length})</h3>
+    <div class="liste">${aValider.map((p) => carteCaisse(p, true)).join('') || '<div class="vide">Rien à valider 🎉</div>'}</div>
+    <h3>Derniers points traités</h3>
+    <div class="liste">${recents.map((p) => carteCaisse(p, true)).join('') || '<div class="vide">Aucun</div>'}</div>`;
+}
+
+function vueReglagesCaisse() {
+  const p = S.parametresCaisse;
+  return `
+    <h2>Réglages des caisses</h2>
+    <form id="form-param-caisse" class="carte">
+      <label>Remise de l'argent au point</label>
+      <select name="remise">
+        <option value="TOTALE" ${p.remise === 'TOTALE' ? 'selected' : ''}>Totale : tout est remis (sauf le montant gardé ci-dessous)</option>
+        <option value="LIBRE" ${p.remise === 'LIBRE' ? 'selected' : ''}>Partielle : la personne indique combien elle remet</option>
+      </select>
+      <label>Montant gardé en caisse pour la monnaie</label>
+      <input name="fond_caisse" type="number" inputmode="decimal" min="0" step="any" value="${esc(p.fond_caisse || 0)}">
+      <label>Paiement par mobile money accepté à la vente</label>
+      <div class="carte" style="margin:4px 0 10px;padding:6px 12px">${S.filiales.filter((x) => genreFiliale(x.id) === 'stock').map((x) => `<label class="case" style="margin:6px 0"><input type="checkbox" name="paiement_mobile" value="${esc(x.id)}" ${(p.paiement_mobile || []).includes(x.id) ? 'checked' : ''}> ${esc(x.nom)}</label>`).join('')}
+        <div class="mini">Décoché : tout est payé en espèces, le choix n'apparaît pas à la vente.</div></div>
+      <button class="primaire" type="submit">Enregistrer</button>
+      <p class="mini">Ce montant reste dans la caisse après chaque point et sert de départ au point suivant. Mettez 0 pour que la caisse reparte à zéro. Les réglages valent pour toutes les caisses.</p>
+    </form>`;
+}
+
+async function validerPointCaisse(id) {
+  const decision = document.querySelector(`[data-decision-caisse="${id}"]`).value;
+  const note = document.querySelector(`[data-note-caisse="${id}"]`).value.trim();
+  const p = S.pointsCaisse.find((x) => x.id === id);
+  const msg = { PERTE: `Enregistrer la perte de ${argent(Math.abs(p.ecart))} ?\nElle sera comptée dans le résultat de « ${nomFiliale(p.filiale_id)} ».`,
+    EXCEDENT: `Enregistrer l'excédent de ${argent(p.ecart)} ?\nIl sera compté en recette de « ${nomFiliale(p.filiale_id)} ».`,
+    RETENUE: `Retenir ${argent(Math.abs(p.ecart))} sur le salaire de ${p.caissier_nom || p.caissier} ?`,
+    COMPENSE: `Compenser l'excédent de ${argent(p.ecart)} avec ce que doit ${p.caissier_nom || p.caissier} ?` }[decision];
+  if (msg && !window.confirm(msg + '\nCette décision est définitive.')) return;
+  try {
+    await apiConnecte({ action: 'validerPointCaisse', data: { point_id: id, decision, note } });
+    toast('Décision enregistrée ✔');
+    await synchroniser();
+  } catch (e) { toast(messageReseau(e), true); }
+}
+
+
+// ---------- Écarts par caissier, retenues sur salaire et fiches de paie ----------
+const moisLong = (m) => { const [a, n] = String(m).split('-').map(Number); const t = new Date(a, n - 1, 1).toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' }); return t.charAt(0).toUpperCase() + t.slice(1); };
+const moisCourant = () => aujourdhui().slice(0, 7);
+const mobileActif = (f) => (S.parametresCaisse.paiement_mobile || []).includes(f);
+const trouverFiche = (id) => ((S.ecarts.data || {}).caissiers || []).flatMap((c) => c.fiches).concat(S.mesEcarts.fiches || []).find((f) => f.id === id) || null;
+const libelleEcart = (e) => (e.genre === 'MM' ? '📱 ' : '💰 ') + esc(nomFiliale(e.filiale_id)) + ' · ' + jourCourt(e.date);
+
+async function chargerEcarts() {
+  const d = new Date();
+  const per = S.ecarts.periode === 'mois_dernier'
+    ? { debut: ymd(new Date(d.getFullYear(), d.getMonth() - 1, 1)), fin: ymd(new Date(d.getFullYear(), d.getMonth(), 0)) }
+    : S.ecarts.periode === 'annee' ? { debut: ymd(new Date(d.getFullYear(), 0, 1)), fin: aujourdhui() } : { debut: debutMois(), fin: aujourdhui() };
+  S.ecarts.chargement = true; S.ecarts.erreur = '';
+  rafraichirVue(true);
+  try { S.ecarts.data = await apiConnecte({ action: 'ecartsCaissiers', data: per }); }
+  catch (e) { S.ecarts.erreur = messageReseau(e); }
+  S.ecarts.chargement = false;
+  if (S.vue === 'caisse' && S.sous.caisse === 'ecarts') { rafraichirVue(true); majNetFiche(); }
+}
+
+function vueEcarts() {
+  const E = S.ecarts;
+  if (!E.data && !E.chargement && !E.erreur) setTimeout(chargerEcarts, 0);
+  const liste = ((E.data || {}).caissiers || []).slice().sort((a, b) => a.solde_a_retenir - b.solde_a_retenir || a.net - b.net).reverse();
+  const totalRet = arr(liste.reduce((t, c) => t + Math.max(c.solde_a_retenir, 0), 0));
+  return `${S.bulletin ? bulletin(S.bulletin) : ''}
+    <h2>Écarts par caissier & paie</h2>
+    <div class="onglets">${[['mois', 'Ce mois'], ['mois_dernier', 'Mois dernier'], ['annee', 'Cette année']].map(([k, n]) => `<button data-ecarts-periode="${k}" class="${E.periode === k ? 'actif' : ''}">${n}</button>`).join('')}
+      <button data-action="charger-ecarts">↻</button></div>
+    ${E.chargement ? '<div class="vide">Calcul en cours…</div>' : ''}
+    ${E.erreur ? `<div class="alerte">${esc(E.erreur)}</div>` : ''}
+    ${E.data ? `<div class="carte"><table class="tableau tb">
+      <tr><th>Personne</th><th>Manquants</th><th>Excédents</th><th>À retenir</th></tr>
+      ${liste.map((c) => `<tr><td>${esc(c.nom)}${c.a_decider ? ' <span class="etat EN_ATTENTE">' + c.a_decider + '</span>' : ''}</td><td class="${c.manquants < 0 ? 'negatif' : ''}">${compact(c.manquants)}</td><td>${compact(c.excedents)}</td><td><b>${compact(Math.max(c.solde_a_retenir, 0))}</b></td></tr>`).join('')}
+      <tr class="fort"><td>Total à retenir</td><td></td><td></td><td>${compact(totalRet)}</td></tr></table>
+      <div class="mini" style="margin-top:6px">Du ${jourLong(E.data.debut)} au ${jourLong(E.data.fin)} · caisses espèces 💰 et mobile money 📱. « À retenir » = manquants mis en retenue − excédents compensés − retenues déjà faites (toutes périodes). Le chiffre orange = écarts encore à décider.</div></div>
+      ${liste.map(carteEmploye).join('')}` : ''}`;
+}
+
+function carteEmploye(c) {
+  const ouvert = S.ecarts.fiche === c.login;
+  return `<details class="carte" ${ouvert ? 'open' : ''}>
+    <summary><b>${esc(c.nom)}</b> · ${esc(c.role)}${c.solde_a_retenir > 0.005 ? ` · à retenir <b class="negatif">${argent(c.solde_a_retenir)}</b>` : ''}</summary>
+    <div class="mini" style="margin-top:6px">Salaire de base : ${c.salaire ? argent(c.salaire) : 'non renseigné'} · ${c.nb_points} point(s) sur la période · net des écarts ${argent(c.net)}${c.solde_a_retenir < -0.005 ? ' · crédit de compensation ' + argent(-c.solde_a_retenir) : ''}</div>
+    ${c.ecarts.length ? `<table class="tableau" style="margin-top:6px">${c.ecarts.map((e) => `<tr><td>${libelleEcart(e)}<div class="mini">${esc((e.genre === 'MM' ? STATUTS_POINT : STATUTS_CAISSE)[e.statut] || e.statut)}${e.commentaire ? ' · 💬 ' + esc(e.commentaire) : ''}${e.decision_note ? ' · ' + esc(e.decision_note) : ''}</div></td><td>${badgeEcart(e.ecart)}</td></tr>`).join('')}</table>` : '<div class="mini" style="margin-top:6px">Aucun écart sur la période.</div>'}
+    ${c.fiches.length ? `<div class="titre" style="margin-top:10px">Fiches de paie</div><div class="liste">${c.fiches.slice().reverse().map((f) => `<div class="element"><div><div class="titre">${moisLong(f.mois)}${f.statut === 'ANNULEE' ? ' <span class="etat ERREUR">annulée</span>' : ''}</div><div class="sous">net ${argent(f.net)}${f.retenue_caisse ? ' · retenue ' + argent(f.retenue_caisse) : ''}</div></div>
+      <span><button class="petit" data-action="voir-bulletin" data-id="${esc(f.id)}">Voir</button>${f.statut !== 'ANNULEE' ? ` <button class="petit danger" data-action="annuler-fiche" data-id="${esc(f.id)}">Annuler</button>` : ''}</span></div>`).join('')}</div>` : ''}
+    <div class="actions"><button class="ok" data-action="ouvrir-fiche" data-login="${esc(c.login)}">${ouvert ? 'Fermer' : '🧾 Faire la fiche de paie'}</button></div>
+    ${ouvert ? formFiche(c) : ''}
+  </details>`;
+}
+
+function formFiche(c) {
+  const fil = c.filiales.length ? c.filiales : S.filiales.map((x) => x.id);
+  const aRetenir = Math.max(c.solde_a_retenir, 0);
+  return `<form id="form-fiche" class="carte" data-login="${esc(c.login)}" data-max="${aRetenir}" style="margin-top:8px">
+    <div class="grille2">
+      <div><label>Mois</label><input name="mois" type="month" value="${moisCourant()}" required></div>
+      <div><label>Filiale qui paie</label><select name="filiale_id">${fil.map((id) => `<option value="${esc(id)}">${esc(nomFiliale(id))}</option>`).join('')}</select></div>
+      <div><label>Salaire de base</label><input name="salaire_base" type="number" inputmode="decimal" min="0" step="any" value="${c.salaire || ''}" data-champ="fiche" required></div>
+      <div><label>Prime</label><input name="prime" type="number" inputmode="decimal" min="0" step="any" value="0" data-champ="fiche"></div>
+      <div><label>Retenue manquants (max ${compact(aRetenir)})</label><input name="retenue_caisse" type="number" inputmode="decimal" min="0" max="${aRetenir}" step="any" value="${aRetenir}" data-champ="fiche"></div>
+      <div><label>Avance sur salaire</label><input name="avance" type="number" inputmode="decimal" min="0" step="any" value="0" data-champ="fiche"></div>
+    </div>
+    <input name="note" placeholder="Note (ex. retenue étalée, reste le mois prochain)">
+    ${c.salaire ? '' : '<label class="case"><input type="checkbox" name="salaire_defaut" checked> Mémoriser ce salaire de base</label>'}
+    <div id="net-fiche" class="total"></div>
+    <button class="primaire" type="submit">Valider la fiche de paie</button>
+    <p class="mini">La dépense « Salaire » est enregistrée au montant brut (base + prime) dans la filiale choisie. Pour étaler une retenue, mettez une partie seulement : le reste sera proposé le mois suivant.</p>
+  </form>`;
+}
+
+function majNetFiche() {
+  const form = $('#form-fiche');
+  const z = $('#net-fiche');
+  if (!form || !z) return;
+  const v = (n) => nombre(form[n].value);
+  const net = arr(v('salaire_base') + v('prime') - v('retenue_caisse') - v('avance'));
+  const trop = v('retenue_caisse') > Number(form.dataset.max) + 0.005;
+  z.innerHTML = trop ? `<span class="negatif">Retenue au-dessus de ${argent(Number(form.dataset.max))}</span>` : `<span>Net à payer</span><span class="${net < 0 ? 'negatif' : ''}">${argent(net)}</span>`;
+}
+
+async function enregistrerFiche(form) {
+  const fd = new FormData(form);
+  const data = { login: form.dataset.login, mois: fd.get('mois'), filiale_id: fd.get('filiale_id'), salaire_base: nombre(fd.get('salaire_base')), prime: nombre(fd.get('prime')),
+    retenue_caisse: nombre(fd.get('retenue_caisse')), avance: nombre(fd.get('avance')), note: fd.get('note').trim(), salaire_defaut: fd.get('salaire_defaut') === 'on' };
+  if (data.salaire_base + data.prime - data.retenue_caisse - data.avance < 0) { toast('Le net à payer ne peut pas être négatif', true); return; }
+  const b = form.querySelector('button[type=submit]');
+  b.disabled = true;
+  try {
+    const r = await apiConnecte({ action: 'saveFichePaie', data });
+    toast('Fiche de paie enregistrée ✔ net ' + argent(r.fiche.net));
+    S.ecarts.fiche = '';
+    await chargerEcarts();
+    S.bulletin = r.fiche;
+    rafraichirVue(true);
+    window.scrollTo(0, 0);
+  } catch (e) { toast(messageReseau(e), true); } finally { b.disabled = false; }
+}
+
+async function annulerFiche(id) {
+  const f = trouverFiche(id);
+  if (!f || !window.confirm(`Annuler la fiche de paie de ${f.nom} (${moisLong(f.mois)}) ?\nLa dépense de salaire passe à 0 et la retenue redevient à retenir.`)) return;
+  try { await apiConnecte({ action: 'annulerFichePaie', data: { fiche_id: id } }); toast('Fiche annulée'); S.bulletin = null; await chargerEcarts(); }
+  catch (e) { toast(messageReseau(e), true); }
+}
+
+// Bulletin imprimable (même mise en page que le relevé des tiers : seul ce bloc s'imprime)
+function bulletin(f) {
+  return `<div id="releve" class="carte">
+    <div style="display:flex;justify-content:space-between;gap:8px"><div style="font-size:17px;font-weight:700">Bulletin de paie · ${esc(moisLong(f.mois))}</div><button class="petit no-print" data-action="fermer-bulletin">✕</button></div>
+    <div class="mini">${esc(CFG.NOM_APPLICATION || 'Gestion Stock')} · ${esc(nomFiliale(f.filiale_id))} · édité le ${jourLong(f.cree_le || new Date().toISOString())}${f.statut === 'ANNULEE' ? ' · <b class="negatif">ANNULÉ</b>' : ''}</div>
+    <div style="margin:8px 0"><b>${esc(f.nom)}</b> <span class="mini">(${esc(f.login)})</span></div>
+    <table class="tableau">
+      <tr><td>Salaire de base</td><td>${argent(f.salaire_base)}</td></tr>
+      ${f.prime ? `<tr><td>+ Prime</td><td>${argent(f.prime)}</td></tr>` : ''}
+      <tr><td>= Salaire brut</td><td>${argent(f.salaire_base + f.prime)}</td></tr>
+      ${f.retenue_caisse ? `<tr><td>− Retenue manquants de caisse</td><td>− ${argent(f.retenue_caisse)}</td></tr>` : ''}
+      ${f.avance ? `<tr><td>− Avance sur salaire</td><td>− ${argent(f.avance)}</td></tr>` : ''}
+      <tr class="fort"><td>Net à payer</td><td>${argent(f.net)}</td></tr>
+    </table>
+    ${f.reste_a_retenir > 0.005 ? `<div class="mini" style="margin-top:6px">Reste à retenir sur les prochains salaires : <b>${argent(f.reste_a_retenir)}</b></div>` : ''}
+    ${f.note ? `<div class="mini" style="margin-top:6px">${esc(f.note)}</div>` : ''}
+    <div class="grille2" style="margin-top:26px"><div class="mini">Signature de l'employé<br><br>…………………………</div><div class="mini">Signature de la direction<br><br>…………………………</div></div>
+    <div class="actions no-print"><button data-action="imprimer-releve">🖨 Imprimer / PDF</button><button class="ok" data-action="whatsapp-bulletin">WhatsApp</button></div>
+  </div>`;
+}
+
+function texteBulletin(f) {
+  return [`Bulletin de paie – ${moisLong(f.mois)}`, `${f.nom}`, '', `Salaire de base : ${argent(f.salaire_base)}`]
+    .concat(f.prime ? [`Prime : +${argent(f.prime)}`] : [])
+    .concat(f.retenue_caisse ? [`Retenue manquants de caisse : -${argent(f.retenue_caisse)}`] : [])
+    .concat(f.avance ? [`Avance sur salaire : -${argent(f.avance)}`] : [])
+    .concat([`Net à payer : ${argent(f.net)}`])
+    .concat(f.reste_a_retenir > 0.005 ? [`Reste à retenir : ${argent(f.reste_a_retenir)}`] : []).join('\n');
+}
+
+// Plus : ce que chacun voit de ses écarts et de sa paie
+function vueMesEcarts() {
+  const m = S.mesEcarts;
+  if (!m.ecarts.length && !m.fiches.length && !(m.solde_a_retenir > 0)) return '';
+  return `<h3>Mes écarts de caisse et ma paie</h3>
+    <div class="carte">
+      <div>À retenir sur mon salaire : <b class="${m.solde_a_retenir > 0.005 ? 'negatif' : ''}">${argent(Math.max(m.solde_a_retenir, 0))}</b></div>
+      ${m.ecarts.length ? `<table class="tableau" style="margin-top:6px">${m.ecarts.slice().reverse().map((e) => `<tr><td>${libelleEcart(e)}<div class="mini">${esc((e.genre === 'MM' ? STATUTS_POINT : STATUTS_CAISSE)[e.statut] || e.statut)}${e.decision_note ? ' · ' + esc(e.decision_note) : ''}</div></td><td>${badgeEcart(e.ecart)}</td></tr>`).join('')}</table>` : ''}
+      <div class="mini" style="margin-top:6px">Écarts des 3 derniers mois.</div>
+    </div>
+    ${m.fiches.length ? `<div class="liste">${m.fiches.slice().reverse().map((f) => `<div class="element"><div><div class="titre">Fiche de paie · ${moisLong(f.mois)}</div><div class="sous">net ${argent(f.net)}</div></div><button class="petit" data-action="voir-bulletin" data-id="${esc(f.id)}">Voir</button></div>`).join('')}</div>` : ''}`;
 }
 
 // ---------- Mobile money : achat de crédit ----------
@@ -1015,8 +1403,12 @@ function vueAdminTiers(liste) {
 function vueVente() {
   const options = S.clients.slice().sort((a, b) => String(a.nom).localeCompare(String(b.nom), 'fr'))
     .map((c) => `<option value="${esc(c.id)}">${esc(c.nom)}${c.telephone ? ' · ' + esc(c.telephone) : ''}</option>`).join('');
+  const regul = S.regul && S.pointsCaisse.find((p) => p.id === S.regul);
   return `
-    <h2>Nouvelle vente</h2>
+    ${regul ? `<div class="carte" style="border-color:var(--orange)"><div class="titre">🧾 Vente oubliée · point du ${dateCourte(regul.date)}</div>
+      <div class="mini">Excédent à expliquer : <b>${argent(regul.ecart)}</b>. Cette vente est rattachée au point : l'argent est déjà compté, il n'entre pas dans votre caisse actuelle. Le stock est corrigé.</div>
+      <div class="actions"><button class="petit" data-action="annuler-regul">Annuler</button></div></div>` : ''}
+    <h2>${regul ? 'Vente oubliée' : 'Nouvelle vente'}</h2>
     <input id="rech-vente" type="search" placeholder="🔎 Rechercher un article…" autocomplete="off">
     <div id="liste-vente" class="liste"></div>
     <h3>Panier</h3>
@@ -1030,6 +1422,9 @@ function vueVente() {
       <label class="case"><input type="checkbox" id="livrer"> À livrer</label>
       <input id="adresse" placeholder="Adresse de livraison" hidden>
     </div>
+    ${!regul && mobileActif(filialeActive()) ? `<div class="carte"><label>Paiement</label>
+      <div class="onglets" style="margin:0">${[['ESPECES', '💵 Espèces'], ['MOBILE', '📱 Mobile money']].map(([k, n]) => `<button type="button" data-paiement="${k}" class="${S.paiement === k ? 'actif' : ''}">${n}</button>`).join('')}</div>
+      <div class="mini" style="margin-top:6px">${S.paiement === 'MOBILE' ? 'Payé par mobile money : n\'entre pas dans votre caisse espèces.' : 'Payé en espèces : compté dans votre caisse.'}</div></div>` : ''}
     <div class="total"><span>Total</span><span id="total">${argent(0)}</span></div>
     <button class="primaire" data-action="valider-vente">Valider la vente</button>`;
 }
@@ -1088,12 +1483,16 @@ async function validerVente() {
   const adresse = livrer ? ($('#adresse').value.trim() || (c && c.adresse) || '') : '';
   if (livrer && !adresse) { toast("Indiquez l'adresse de livraison", true); return; }
   const total = lignes.reduce((s, l) => s + montantLigne(l), 0);
-  await mettreEnFile('VENTE', { id: nouvelId('V'), filiale_id: f, client_id: clientId || '', livrer, adresse, total,
+  const regul = S.regul;
+  await mettreEnFile('VENTE', { id: nouvelId('V'), filiale_id: f, client_id: clientId || '', livrer, adresse, total, paiement: regul || !mobileActif(f) ? 'ESPECES' : S.paiement, point_caisse: regul || '',
     lignes: lignes.map((l) => (l.mode ? { article_id: l.article_id, quantite: l.quantite, prix: l.prix, mode: l.mode, prix_bouteille: l.prix_bouteille,
       article_vide_id: l.mode === 'ECHANGE' ? (l.article_vide_id || '') : '', supplement: l.mode === 'ECHANGE' && l.article_vide_id ? (l.supplement || 0) : 0 }
       : { article_id: l.article_id, quantite: l.quantite, prix: l.prix })) });
   S.panier = [];
-  toast((total < 0 ? 'Remboursement enregistré ✔ ' : 'Vente enregistrée ✔ ') + argent(Math.abs(total)));
+  const paiement = S.paiement;
+  S.paiement = 'ESPECES';
+  if (regul) { S.regul = null; S.vue = 'caisse'; toast('Vente oubliée rattachée au point ✔ ' + argent(total)); afficher(); return; }
+  toast((total < 0 ? 'Remboursement enregistré ✔ ' : 'Vente enregistrée ✔ ') + argent(Math.abs(total)) + (paiement === 'MOBILE' ? ' · mobile money' : ''));
   rafraichirVue(true);
 }
 
@@ -1539,6 +1938,7 @@ function vueDepenses() {
       <input name="montant" type="number" inputmode="decimal" min="0" step="any" required>
       <input name="libelle" placeholder="Libellé (ex. salaire novembre)">
       <input name="beneficiaire" placeholder="Bénéficiaire (ex. nom de l'employé)">
+      ${aUneCaisse(f) ? '<label class="case"><input type="checkbox" name="caisse" checked> Payée avec l\'argent de ma caisse</label>' : ''}
       <button class="primaire" type="submit">Enregistrer la dépense</button>
     </form>
     ${typeFiliale(f) === 'MOBILE_MONEY' ? '<p class="note">Mobile money : la dépense est payée avec l\'argent des comptes ou de la caisse, donc le <b>fond de roulement baisse</b> du même montant (pas de faux manquant au prochain point).</p>'
@@ -1582,7 +1982,7 @@ function vuePlus() {
       <div class="sous">${dateCourte(o.date)}${o.data.filiale_id ? ' · ' + esc(nomFiliale(o.data.filiale_id)) : ''}${o.data.total ? ' · ' + argent(o.data.total) : o.data.montant ? ' · ' + argent(o.data.montant) : ''}</div>
       ${o.erreur ? `<div class="alerte">${esc(o.erreur)}</div>` : ''}</div>
       ${o.statut === 'ERREUR' ? `<button class="petit danger" data-action="suppr-op" data-guid="${esc(o.guid)}">Supprimer</button>` : ''}</div>`;
-  return `
+  return `${S.bulletin && role() !== 'admin' ? bulletin(S.bulletin) : ''}
     <h2>${esc(u.nom)} <span class="badge">${esc(u.role)}</span></h2>
     <h3>Synchronisation</h3>
     <div class="carte">
@@ -1599,6 +1999,7 @@ function vuePlus() {
       <input name="confirmation" type="password" placeholder="Confirmer le nouveau mot de passe" autocomplete="new-password" required>
       <button class="primaire" type="submit">Changer le mot de passe</button>
     </form>
+    ${role() !== 'admin' ? vueMesEcarts() : ''}
     ${role() === 'admin' ? vueAdminFiliales() + vueAdminUtilisateurs() : ''}
     <h3>Session</h3>
     <button class="danger" style="width:100%" data-action="deconnexion">Se déconnecter</button>
@@ -1634,6 +2035,8 @@ function vueAdminUtilisateurs() {
       <label>Filiales (une ou plusieurs)</label>
       <div class="carte" style="margin:4px 0 10px;padding:6px 12px">${S.filiales.map((x) => `<label class="case" style="margin:6px 0"><input type="checkbox" name="filiales" value="${esc(x.id)}" ${e && (e.filiales || []).includes(x.id) ? 'checked' : ''}> ${esc(x.nom)}</label>`).join('')}
         <div class="mini">L'admin voit toujours tout le groupe : pas besoin de cocher.</div></div>
+      <label>Salaire mensuel de base (pour la fiche de paie)</label>
+      <input name="salaire" type="number" inputmode="decimal" min="0" step="any" value="${e && e.salaire ? esc(e.salaire) : ''}" placeholder="ex. 50000">
       <input name="password" type="password" autocomplete="new-password" placeholder="${e ? 'Nouveau mot de passe (laisser vide pour ne pas changer)' : 'Mot de passe (6 caractères min.)'}" ${e ? '' : 'required minlength="6"'}>
       ${e ? `<label class="case"><input type="checkbox" name="actif" ${e.actif ? 'checked' : ''}> Compte actif</label>` : ''}
       <button class="primaire" type="submit">${e ? 'Enregistrer' : 'Créer le compte'}</button>
@@ -1652,6 +2055,7 @@ async function enregistrerUtilisateur(form) {
   const data = { login: f.get('login').trim().toLowerCase(), nom: f.get('nom').trim(), role: f.get('role'), filiales: f.getAll('filiales') };
   if (data.role !== 'admin' && !data.filiales.length) { toast('Cochez au moins une filiale', true); return; }
   if (f.get('password')) data.password = f.get('password');
+  if (f.get('salaire') !== '') data.salaire = nombre(f.get('salaire'));
   if (S.editionUtilisateur) data.actif = !!form.querySelector('[name=actif]').checked;
   const b = form.querySelector('button[type=submit]');
   b.disabled = true;
@@ -1683,6 +2087,10 @@ document.addEventListener('click', async (ev) => {
   if (nav) { S.vue = nav.dataset.vue; afficher(); window.scrollTo(0, 0); if (S.vue === 'tableau' && !S.tb.chargement) chargerTableau(); return; }
   const per = ev.target.closest('[data-periode]');
   if (per) { S.tb.periode = per.dataset.periode; if (S.tb.periode === 'perso') rafraichirVue(true); else chargerTableau(); return; }
+  const pai = ev.target.closest('[data-paiement]');
+  if (pai) { S.paiement = pai.dataset.paiement; document.querySelectorAll('[data-paiement]').forEach((b) => b.classList.toggle('actif', b === pai)); const m = pai.closest('.carte').querySelector('.mini'); if (m) m.textContent = S.paiement === 'MOBILE' ? 'Payé par mobile money : n\'entre pas dans votre caisse espèces.' : 'Payé en espèces : compté dans votre caisse.'; return; }
+  const pe = ev.target.closest('[data-ecarts-periode]');
+  if (pe) { S.ecarts.periode = pe.dataset.ecartsPeriode; chargerEcarts(); return; }
   const tch = ev.target.closest('[data-tiers]');
   if (tch) { S.tiersChoisi = tch.dataset.tiers; S.releve = null; rafraichirVue(true); return; }
   const lf = ev.target.closest('[data-liv-filtre]');
@@ -1699,6 +2107,23 @@ document.addEventListener('click', async (ev) => {
     case 'synchro': synchroniser(true); break;
     case 'actualiser-tableau': chargerTableau(); break;
     case 'valider-point': await bloquer(() => validerPoint(el.dataset.id)); break;
+    case 'valider-caisse': await bloquer(() => validerPointCaisse(el.dataset.id)); break;
+    case 'vente-oubliee': {
+      const p = S.pointsCaisse.find((x) => x.id === el.dataset.id);
+      if (!p) break;
+      S.regul = p.id; S.panier = []; S.paiement = 'ESPECES';
+      if (p.filiale_id !== filialeActive()) { S.filialeChoisie = p.filiale_id; await idb.put('kv', p.filiale_id, 'filialeChoisie'); }
+      S.vue = 'vente'; afficher(); window.scrollTo(0, 0);
+      break;
+    }
+    case 'annuler-regul': S.regul = null; S.panier = []; S.vue = 'caisse'; afficher(); break;
+    case 'charger-ecarts': chargerEcarts(); break;
+    case 'ouvrir-fiche': S.ecarts.fiche = S.ecarts.fiche === el.dataset.login ? '' : el.dataset.login; S.bulletin = null; rafraichirVue(true); majNetFiche(); break;
+    case 'voir-bulletin': S.bulletin = trouverFiche(el.dataset.id); rafraichirVue(true); window.scrollTo(0, 0); break;
+    case 'fermer-bulletin': S.bulletin = null; rafraichirVue(true); break;
+    case 'whatsapp-bulletin': if (S.bulletin) window.open('https://wa.me/?text=' + encodeURIComponent(texteBulletin(S.bulletin)), '_blank'); break;
+    case 'annuler-fiche': await bloquer(() => annulerFiche(el.dataset.id)); break;
+    case 'voir-vente': { const z = document.getElementById('art-' + el.dataset.id); if (z) z.hidden = !z.hidden; break; }
     case 'valider-achat': await bloquer(() => validerAchat(el.dataset.id, el.dataset.decision)); break;
     case 'imprimer-releve': window.print(); break;
     case 'whatsapp-releve': {
@@ -1759,6 +2184,8 @@ document.addEventListener('input', (ev) => {
   if (rech) majRecherche(t.id, rech[0], rech[1]);
   if (t.id === 'rech-stock') majListeStock();
   if (t.dataset.champ === 'point-solde') majResumePoint();
+  if (t.dataset.champ === 'caisse') majResumeCaisse();
+  if (t.dataset.champ === 'fiche') majNetFiche();
   if (t.id === 'rech-cat') majCatalogue();
   if (t.dataset.champ && t.dataset.champ.startsWith('cat-') && t.dataset.champ !== 'cat-coche') {
     const c = ligneCatalogue(t.dataset.id);
@@ -1843,6 +2270,15 @@ document.addEventListener('submit', async (ev) => {
     case 'form-prix': enregistrerPrix(f); break;
     case 'form-mdp': changerMotDePasse(f); break;
     case 'form-point': await enregistrerPoint(f); break;
+    case 'form-caisse': await enregistrerPointCaisse(f); break;
+    case 'form-fiche': await enregistrerFiche(f); break;
+    case 'form-param-caisse': {
+      const fond = nombre(fd.get('fond_caisse'));
+      if (!(fond >= 0)) { toast('Montant invalide', true); return; }
+      try { await apiConnecte({ action: 'saveParametresCaisse', data: { fond_caisse: fond, remise: fd.get('remise'), paiement_mobile: fd.getAll('paiement_mobile') } }); toast('Réglages de caisse enregistrés ✔'); await synchroniser(); }
+      catch (e) { toast(messageReseau(e), true); }
+      break;
+    }
     case 'form-credit': {
       const paye = nombre(fd.get('montant_paye')), recu = nombre(fd.get('credit_recu'));
       if (!(paye > 0) || !(recu > 0)) { toast('Montant payé et crédit reçu obligatoires', true); return; }
@@ -1900,7 +2336,7 @@ document.addEventListener('submit', async (ev) => {
     case 'form-depense': {
       const montant = nombre(fd.get('montant'));
       if (!(montant > 0)) { toast('Montant invalide', true); return; }
-      await mettreEnFile('DEPENSE', { id: nouvelId('D'), filiale_id: filialeActive(), categorie: fd.get('categorie'), montant, libelle: fd.get('libelle').trim(), beneficiaire: fd.get('beneficiaire').trim() });
+      await mettreEnFile('DEPENSE', { id: nouvelId('D'), filiale_id: filialeActive(), categorie: fd.get('categorie'), montant, libelle: fd.get('libelle').trim(), beneficiaire: fd.get('beneficiaire').trim(), caisse: fd.get('caisse') === 'on' });
       toast('Dépense enregistrée ✔ ' + argent(montant));
       rafraichirVue(true);
       break;

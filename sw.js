@@ -1,6 +1,6 @@
 // Service worker : garde l'application sur le téléphone pour qu'elle s'ouvre sans réseau.
 // Après une modification des fichiers, augmentez le numéro de version.
-const VERSION = 'gestion-stock-v2';
+const VERSION = 'gestion-stock-v4';
 const FICHIERS = ['./', './index.html', './app.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
