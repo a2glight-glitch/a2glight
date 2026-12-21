@@ -69,14 +69,14 @@ const idb = {
 // ---------- État ----------
 const CLES_DONNEES = ['filiales', 'articles', 'stocks', 'clients', 'fournisseurs', 'commandes', 'receptions', 'depenses', 'livraisons',
   'comptesMM', 'fonds', 'points', 'achatsCredit', 'commissions', 'fondMouvements', 'tiers', 'tiersMouvements',
-  'caisse', 'pointsCaisse', 'caisses', 'parametresCaisse', 'mesEcarts'];
-const videPour = (k) => (k === 'fonds' || k === 'caisse' ? {} : k === 'parametresCaisse' ? { fond_caisse: 0, remise: 'TOTALE', paiement_mobile: [] } : k === 'mesEcarts' ? { solde_a_retenir: 0, ecarts: [], fiches: [] } : []);
+  'caisse', 'pointsCaisse', 'caisses', 'parametresCaisse', 'mesEcarts', 'parametresTiers', 'ordresTiers'];
+const videPour = (k) => (k === 'fonds' || k === 'caisse' ? {} : k === 'parametresCaisse' ? { fond_caisse: 0, remise: 'TOTALE', paiement_mobile: [] } : k === 'mesEcarts' ? { solde_a_retenir: 0, ecarts: [], fiches: [] } : k === 'parametresTiers' ? { alerte_jours: 7, prevision_mois: 3 } : []);
 const S = {
   session: null, file: [], derniereSynchro: null, synchroEnCours: false, erreurSynchro: '',
   filiales: [], articles: [], stocks: [], clients: [], fournisseurs: [], commandes: [], receptions: [], depenses: [], livraisons: [],
   comptesMM: [], fonds: {}, points: [], achatsCredit: [], commissions: [], fondMouvements: [], tiers: [], tiersMouvements: [], tiersChoisi: '', releve: null,
   caisse: {}, pointsCaisse: [], caisses: [], parametresCaisse: { fond_caisse: 0, remise: 'TOTALE', paiement_mobile: [] }, paiement: 'ESPECES',
-  mesEcarts: { solde_a_retenir: 0, ecarts: [], fiches: [] }, regul: null, bulletin: null,
+  mesEcarts: { solde_a_retenir: 0, ecarts: [], fiches: [] }, regul: null, bulletin: null, parametresTiers: { alerte_jours: 7, prevision_mois: 3 }, tiersAction: null, ordresTiers: [], ordreForm: false, ordreEdit: '', notifies: [],
   ecarts: { periode: 'mois', data: null, chargement: false, erreur: '', ouvert: '', fiche: '' },
   filialeChoisie: '', vue: 'vente', sous: { stock: 'liste', achats: 'reception', caisse: 'ma' },
   panier: [], rec: null, cmd: null, trf: null, editPrix: null,
@@ -97,6 +97,7 @@ async function chargerEtat() {
   S.session = (await idb.get('kv', 'session')) || null;
   for (const k of CLES_DONNEES) S[k] = (await idb.get('kv', k)) || videPour(k);
   S.derniereSynchro = (await idb.get('kv', 'derniereSynchro')) || null;
+  S.notifies = (await idb.get('kv', 'notifies')) || [];
   S.filialeChoisie = (await idb.get('kv', 'filialeChoisie')) || '';
   const tb = await idb.get('kv', 'tableau');
   if (tb) Object.assign(S.tb, tb, { chargement: false, erreur: '' });
@@ -303,11 +304,35 @@ function appliquerLocalement(op) {
       break;
     case 'TIERS_MVT':
       if (!S.tiersMouvements.find((x) => x.id === d.id)) {
-        S.tiersMouvements.push({ id: d.id, tiers_id: d.tiers_id, filiale_id: (tiersDe(d.tiers_id) || {}).filiale_id, date: d.date || op.date, type: d.type, libelle: d.libelle, categorie: d.categorie, montant: d.montant, local: true });
+        S.tiersMouvements.push({ id: d.id, tiers_id: d.tiers_id, filiale_id: (tiersDe(d.tiers_id) || {}).filiale_id, date: d.date || op.date, type: d.type, libelle: d.libelle, categorie: d.categorie, montant: d.montant,
+          statut: d.attente ? 'ATTENTE' : 'CONFIRME', date_annonce: d.attente ? (d.date || op.date) : '', montant_annonce: d.attente ? d.montant : '', local: true });
         const t = tiersDe(d.tiers_id);
-        if (t) t.solde = arr((t.solde || 0) + (d.type === 'DEPOT' ? 1 : -1) * d.montant);
+        if (t && !d.attente) t.solde = arr((t.solde || 0) + (d.type === 'DEPOT' ? 1 : -1) * d.montant);
       }
       break;
+    case 'ORDRE_TIERS': {
+      if (d.action === 'CREER') {
+        if (!S.ordresTiers.find((o) => o.id === d.id)) S.ordresTiers.push({ id: d.id, tiers_id: d.tiers_id, filiale_id: (tiersDe(d.tiers_id) || {}).filiale_id, type: d.type, libelle: d.libelle, categorie: d.categorie, montant: d.montant, debut: d.debut, fin: d.fin || '', statut: 'ACTIF', derniere_echeance: '', local: true });
+        break;
+      }
+      const o = S.ordresTiers.find((x) => x.id === d.ordre_id);
+      if (!o) break;
+      if (d.action === 'ARRETER') S.ordresTiers = S.ordresTiers.filter((x) => x !== o);
+      else if (d.action === 'SUSPENDRE') o.statut = 'SUSPENDU';
+      else if (d.action === 'REPRENDRE') o.statut = 'ACTIF';
+      else if (d.action === 'MODIFIER') Object.assign(o, { montant: d.montant }, d.fin !== undefined ? { fin: d.fin } : {});
+      o.local = true;
+      break;
+    }
+    case 'TIERS_CONFIRMER': {
+      const m = S.tiersMouvements.find((x) => x.id === d.mvt_id);
+      if (!m || m.statut !== 'ATTENTE') break;
+      if (d.action === 'ANNULER') { Object.assign(m, { statut: 'ANNULE', motif: d.motif, local: true }); break; }
+      Object.assign(m, { statut: 'CONFIRME', date: d.date || op.date, montant: d.montant, motif: d.motif, local: true });
+      const t = tiersDe(m.tiers_id);
+      if (t) t.solde = arr((t.solde || 0) + signeTiers(m));
+      break;
+    }
     case 'CLIENT': { const c = client(d.id); if (c) Object.assign(c, d); else S.clients.push(Object.assign({}, d)); break; }
     case 'FOURNISSEUR': { const c = fournisseur(d.id); if (c) Object.assign(c, d); else S.fournisseurs.push(Object.assign({}, d)); break; }
     case 'LIVRAISON': { const l = S.livraisons.find((x) => x.id === d.id); if (l) l.statut = d.statut; break; }
@@ -340,6 +365,7 @@ async function synchroniser(manuel) {
     }
     enAttente().forEach(appliquerLocalement);
     await sauverDonnees();
+    setTimeout(notifierTiers, 0);
     S.erreurSynchro = '';
     if (manuel) toast('Synchronisation terminée');
   } catch (e) {
@@ -374,19 +400,36 @@ function toast(msg, erreur) {
 // ---------- Squelette de l'écran ----------
 // Onglets selon le rôle ET le genre de l'activité choisie (stock, mobile money, comptes tiers)
 const VUES = {
-  tableau: { nom: 'Tableau', ico: '📊', roles: ['admin', 'gestionnaire'], genres: ['stock', 'mm', 'tiers'] },
-  vente: { nom: 'Vente', ico: '🛒', roles: ['admin', 'gestionnaire', 'vendeur'], genres: ['stock'] },
-  caisse: { nom: 'Caisse', ico: '💰', roles: ['admin', 'gestionnaire', 'vendeur'], genres: ['stock'] },
-  stock: { nom: 'Stock', ico: '📦', roles: ['admin', 'gestionnaire', 'vendeur', 'livreur'], genres: ['stock'] },
-  achats: { nom: 'Achats', ico: '🚚', roles: ['admin', 'gestionnaire'], genres: ['stock'] },
-  point: { nom: 'Point', ico: '🧮', roles: ['admin', 'gestionnaire'], genres: ['mm'] },
-  credit: { nom: 'Crédit', ico: '📲', roles: ['admin', 'gestionnaire'], genres: ['mm'] },
-  fond: { nom: 'Fond', ico: '🏦', roles: ['admin'], genres: ['mm'] },
-  tiers: { nom: 'Comptes', ico: '👤', roles: ['admin', 'gestionnaire'], genres: ['tiers'] },
-  depenses: { nom: 'Dépenses', ico: '💸', roles: ['admin', 'gestionnaire'], genres: ['stock', 'mm'] },
-  livraisons: { nom: 'Livraisons', ico: '📍', roles: ['admin', 'gestionnaire', 'vendeur', 'livreur'], genres: ['stock'] },
-  plus: { nom: 'Plus', ico: '☰', roles: ['admin', 'gestionnaire', 'vendeur', 'livreur'], genres: ['stock', 'mm', 'tiers'] }
+  tableau: { nom: 'Tableau', roles: ['admin', 'gestionnaire'], genres: ['stock', 'mm', 'tiers'] },
+  vente: { nom: 'Vente', roles: ['admin', 'gestionnaire', 'vendeur'], genres: ['stock'] },
+  caisse: { nom: 'Caisse', roles: ['admin', 'gestionnaire', 'vendeur'], genres: ['stock'] },
+  stock: { nom: 'Stock', roles: ['admin', 'gestionnaire', 'vendeur', 'livreur'], genres: ['stock'] },
+  achats: { nom: 'Achats', roles: ['admin', 'gestionnaire'], genres: ['stock'] },
+  point: { nom: 'Point', roles: ['admin', 'gestionnaire'], genres: ['mm'] },
+  credit: { nom: 'Crédit', roles: ['admin', 'gestionnaire'], genres: ['mm'] },
+  fond: { nom: 'Fond', roles: ['admin'], genres: ['mm'] },
+  tiers: { nom: 'Comptes', roles: ['admin', 'gestionnaire'], genres: ['tiers'] },
+  depenses: { nom: 'Dépenses', roles: ['admin', 'gestionnaire'], genres: ['stock', 'mm'] },
+  livraisons: { nom: 'Livraisons', roles: ['admin', 'gestionnaire', 'vendeur', 'livreur'], genres: ['stock'] },
+  plus: { nom: 'Plus', roles: ['admin', 'gestionnaire', 'vendeur', 'livreur'], genres: ['stock', 'mm', 'tiers'] }
 };
+// Icônes au trait (SVG), dessinées dans la couleur du texte
+const ICONES = {
+  tableau: '<path d="M3 20h18"/><path d="M6 20v-6"/><path d="M12 20V5"/><path d="M18 20v-10"/>',
+  vente: '<circle cx="9" cy="20" r="1.4"/><circle cx="18" cy="20" r="1.4"/><path d="M2.5 3.5h2.8l2.4 11.5h11l2.1-8H6.3"/>',
+  caisse: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10.5h18"/><path d="M15.5 14.5h2.5"/>',
+  stock: '<path d="M12 3 3.5 7v10L12 21l8.5-4V7z"/><path d="M3.5 7 12 11l8.5-4"/><path d="M12 11v10"/>',
+  achats: '<path d="M2.5 6.5h11v9.5h-11z"/><path d="M13.5 9.5h4l3.5 3.5v3h-7.5"/><circle cx="6.5" cy="18" r="1.8"/><circle cx="17" cy="18" r="1.8"/>',
+  point: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V2.5h6V4"/><path d="m9 13 2 2 4-4"/>',
+  credit: '<rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M11 18h2"/>',
+  fond: '<ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6"/><path d="M5 12v6c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8v-6"/>',
+  tiers: '<circle cx="12" cy="8" r="3.8"/><path d="M4.5 20.5c0-3.9 3.4-6 7.5-6s7.5 2.1 7.5 6"/>',
+  depenses: '<path d="M6 2.5h12v19l-3-2-3 2-3-2-3 2z"/><path d="M9 7.5h6"/><path d="M9 11.5h6"/><path d="M9 15.5h3.5"/>',
+  livraisons: '<path d="M12 21.5s7-6.4 7-11.8a7 7 0 1 0-14 0c0 5.4 7 11.8 7 11.8z"/><circle cx="12" cy="9.7" r="2.5"/>',
+  plus: '<path d="M4 6.5h16"/><path d="M4 12h16"/><path d="M4 17.5h16"/>'
+};
+const icone = (v) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONES[v] || ''}</svg>`;
+const MAX_ONGLETS = 4; // onglets dans la barre du bas, en plus de « Plus »
 // Le tableau de bord du mobile money (résultat) est réservé à l'admin
 const tableauVisible = () => role() === 'admin' || mesFiliales().some((f) => typeFiliale(f) !== 'MOBILE_MONEY');
 const filialesTableau = () => mesFiliales().filter((f) => role() === 'admin' || typeFiliale(f) !== 'MOBILE_MONEY');
@@ -397,6 +440,11 @@ function afficher() {
   const genre = genreFiliale(filialeActive());
   const permises = Object.keys(VUES).filter((v) => VUES[v].roles.includes(role()) && VUES[v].genres.includes(genre) && (v !== 'tableau' || tableauVisible()));
   if (!permises.includes(S.vue)) S.vue = permises[0];
+  // Les 4 premiers écrans vont dans la barre du bas ; les autres sont dans « Plus »
+  const ecrans = permises.filter((v) => v !== 'plus');
+  const principales = ecrans.slice(0, MAX_ONGLETS);
+  S.autresVues = ecrans.slice(MAX_ONGLETS);
+  const ongletActif = principales.includes(S.vue) ? S.vue : 'plus';
   const f = filialeActive();
   const choix = mesFiliales();
   const barre = choix.length > 1
@@ -406,9 +454,10 @@ function afficher() {
     <header><h1>${esc(CFG.NOM_APPLICATION || 'Gestion Stock')}</h1><button id="statut" data-action="synchro"></button></header>
     <div class="barre-filiale">${barre}<span style="margin-left:auto">${esc(user().nom || '')}</span></div>
     <main id="contenu"></main>
-    <nav>${permises.map((v) => `<button data-vue="${v}" class="${v === S.vue ? 'actif' : ''}"><span class="ico">${VUES[v].ico}</span>${VUES[v].nom}</button>`).join('')}</nav>`;
+    <nav>${principales.concat('plus').map((v) => `<button data-vue="${v}" class="${v === ongletActif ? 'actif' : ''}" aria-label="${VUES[v].nom}">${icone(v)}<span>${VUES[v].nom}</span></button>`).join('')}</nav>`;
   afficherStatut();
   rafraichirVue(true);
+  majPastilleTiers(alertesTiers().length);
 }
 
 function afficherStatut() {
@@ -515,12 +564,34 @@ function articlesPour(mode) {
   return S.articles; // achats : tout le catalogue
 }
 
+
+// Assemble des morceaux de texte avec « · » seulement entre deux morceaux non vides
+const joindre = (morceaux, sep = ' · ') => morceaux.filter((m) => m !== undefined && m !== null && String(m).trim() !== '').join(sep);
+
+// Quantité + unité accordée : « 7 boîtes », « 23 bidons », « 1 sac » ; les abréviations (kg, l…) restent invariables
+const UNITES_INVARIABLES = ['kg', 'g', 'mg', 't', 'l', 'cl', 'ml', 'dl', 'm', 'cm', 'mm', 'km', 'm2', 'm²', 'm3', 'm³', 'lot', 'pce', 'pcs', 'u', 'ut', 'fcfa'];
+function pluriel(mot) {
+  const m = String(mot);
+  const b = m.toLowerCase();
+  if (!m || UNITES_INVARIABLES.includes(b.replace(/\.$/, '')) || /[sxz]$/.test(b) || /\d/.test(m.slice(-1)) || m.length <= 2) return m;
+  if (/(eau|au|eu)$/.test(b)) return m + 'x';
+  if (/al$/.test(b) && b !== 'bal') return m.slice(0, -2) + 'aux';
+  return m + 's';
+}
+function quantiteUnite(n, unite) {
+  const u = String(unite || '').trim();
+  if (!u) return qte(n);
+  const mots = u.split(' ');
+  if (Math.abs(Number(n)) > 1) mots[0] = pluriel(mots[0]); // « sac 25 kg » → « sacs 25 kg »
+  return qte(n) + ' ' + esc(mots.join(' '));
+}
+
 function badgeStock(a, f = filialeActive()) {
-  if (!stockable(a)) return '<span class="badge" style="background:#eef0ff;color:#4450a8">service</span>';
+  if (!stockable(a)) return '<span class="badge service">service</span>';
   const s = stockDe(a.id, f) || { quantite: 0, stock_min: 0 };
   const cls = s.quantite <= 0 ? 'rupture' : s.quantite <= s.stock_min ? 'bas' : '';
   if (estGaz(a)) return `<span style="text-align:right"><span class="badge ${cls}">${qte(s.quantite)} pleines</span><br><span class="mini">${qte(s.vides || 0)} vides</span></span>`;
-  return `<span class="badge ${cls}">${qte(s.quantite)} ${esc(a.unite || '')}</span>`;
+  return `<span class="badge ${cls}">${quantiteUnite(s.quantite, a.unite)}</span>`;
 }
 
 function majRecherche(idRecherche, idListe, mode) {
@@ -536,7 +607,7 @@ function majRecherche(idRecherche, idListe, mode) {
     const s = stockDe(a.id) || {};
     const prix = mode === 'vente' ? (estGaz(a) ? 'recharge ' + argent(s.prix_vente) + ' · bouteille ' + argent(s.prix_bouteille) : argent(s.prix_vente)) : (s.dernier_prix_achat ? 'dernier achat ' + argent(s.dernier_prix_achat) : '');
     return `<button class="element" data-action="ajouter-${mode}" data-id="${esc(a.id)}">
-      <div><div class="titre">${esc(a.designation)}</div><div class="sous">${esc(a.reference)}${prix ? ' · ' + prix : ''}</div></div>${badgeStock(a)}</button>`;
+      <div><div class="titre">${esc(a.designation)}</div><div class="sous">${joindre([esc(a.reference || ''), prix])}</div></div>${badgeStock(a)}</button>`;
   }).join('') : `<div class="vide">${S.articles.length ? 'Aucun article trouvé' : 'Aucun article. Synchronisez d\'abord.'}</div>`;
 }
 
@@ -649,7 +720,7 @@ function detailActivite(x, d, ouvert) {
       <tr class="fort"><td>Résultat</td><td class="${x.resultat >= 0 ? 'positif' : 'negatif'}">${argent(x.resultat)}</td></tr>
     </table>
     <h3>Meilleurs articles</h3>
-    ${top.length ? `<table class="tableau">${top.map((t) => `<tr><td>${esc(t.designation)}<div class="mini">${qte(t.quantite)} ${esc(t.unite)} · marge ${argent(t.marge)}</div></td><td>${argent(t.ca)}</td></tr>`).join('')}</table>` : '<div class="mini">Aucune vente sur la période</div>'}
+    ${top.length ? `<table class="tableau">${top.map((t) => `<tr><td>${esc(t.designation)}<div class="mini">${quantiteUnite(t.quantite, t.unite)} · marge ${argent(t.marge)}</div></td><td>${argent(t.ca)}</td></tr>`).join('')}</table>` : '<div class="mini">Aucune vente sur la période</div>'}
     <h3>Situation actuelle</h3>
     <div class="mini">Valeur du stock : <b>${argent(x.valeur_stock)}</b> · Achats de la période (frais inclus) : ${argent(x.achats_stockes)} · Transferts reçus : ${argent(x.transferts_entrants)} · envoyés : ${argent(x.transferts_sortants)}</div>
     ${al.ruptures.length ? `<div class="alerte" style="margin-top:6px">⛔ Rupture : ${al.ruptures.map(esc).join(', ')}</div>` : ''}
@@ -673,7 +744,7 @@ function detailSansStock(x, al, cats, ouvert) {
        ${e.points_a_valider ? `<div class="alerte" style="margin-top:6px">🧮 ${e.points_a_valider} point(s) à valider</div>` : ''}
        ${e.points_investigation ? `<div style="margin-top:6px;color:var(--orange);font-size:13px">🔎 ${e.points_investigation} point(s) en investigation</div>` : ''}
        ${e.achats_a_valider ? `<div class="alerte" style="margin-top:6px">📲 ${e.achats_a_valider} achat(s) de crédit à valider</div>` : ''}`
-    : `<table class="tableau">${(e.tiers || []).map((t) => `<tr><td>${esc(t.nom)}</td><td><b>${argent(t.solde)}</b></td></tr>`).join('') || '<tr><td>Aucun tiers</td><td></td></tr>'}</table>
+    : `${e.tiers_attente ? `<div class="${e.tiers_attente_retard ? 'alerte' : 'mini'}" style="margin-bottom:6px">⏳ ${e.tiers_attente} opération(s) en attente${e.tiers_attente_retard ? `, dont ${e.tiers_attente_retard} depuis plus de ${e.tiers_alerte_jours} jours` : ''}</div>` : ''}<table class="tableau">${(e.tiers || []).map((t) => `<tr><td>${esc(t.nom)}</td><td><b>${argent(t.solde)}</b></td></tr>`).join('') || '<tr><td>Aucun tiers</td><td></td></tr>'}</table>
        <div class="mini">Cet argent appartient aux tiers : il n'est pas compté dans le résultat.</div>`;
   return `<details class="carte" ${ouvert ? 'open' : ''}>
     <summary><b>${puce(x.filiale_id)}${esc(x.filiale_nom)}</b> · résultat <b class="${x.resultat >= 0 ? 'positif' : 'negatif'}">${argent(x.resultat)}</b>${e.points_a_valider || e.achats_a_valider ? ' · ⚠️ à valider' : ''}</summary>
@@ -1302,6 +1373,11 @@ function vueFond() {
 const tiersDeLaFiliale = (f = filialeActive()) => S.tiers.filter((t) => t.filiale_id === f);
 const mvtsTiers = (id) => S.tiersMouvements.filter((m) => m.tiers_id === id).sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.id).localeCompare(String(b.id)));
 const signeTiers = (m) => (m.type === 'DEPOT' ? 1 : -1) * m.montant;
+// Opérations confirmées (comptent dans le solde) et opérations en attente (annoncées, pas encore reçues ou payées)
+const confirme = (m) => !m.statut || m.statut === 'CONFIRME';
+const enAttenteTiers = (id) => mvtsTiers(id).filter((m) => m.statut === 'ATTENTE');
+const joursAttente = (m) => Math.floor((Date.now() - new Date(m.date_annonce || m.date).getTime()) / 86400000);
+const enRetardTiers = (m) => S.parametresTiers.alerte_jours > 0 && joursAttente(m) > S.parametresTiers.alerte_jours;
 
 function vueTiers() {
   const f = filialeActive();
@@ -1316,6 +1392,9 @@ function vueTiers() {
     ${t ? `
     <div class="carte"><div class="mini">Solde de ${esc(t.nom)}</div><div style="font-size:24px;font-weight:700" class="${t.solde < 0 ? 'negatif' : ''}">${argent(t.solde)}</div>
       ${t.telephone ? `<div class="mini">📞 ${esc(t.telephone)}</div>` : ''}${t.frais_mode !== 'AUCUN' && t.frais_valeur > 0 ? `<div class="mini">Frais de service : ${t.frais_mode === 'FIXE' ? argent(t.frais_valeur) + ' par dépense' : qte(t.frais_valeur) + ' % des dépenses'}</div>` : ''}</div>
+    ${blocAttenteTiers(t)}
+    ${blocPrevisionTiers(t)}
+    ${blocOrdresTiers(t)}
     <form id="form-tiers-mvt" class="carte">
       <div class="grille2">
         <div><label>Opération</label><select name="type"><option value="DEPENSE">Dépense pour le tiers</option><option value="DEPOT">Dépôt du tiers</option></select></div>
@@ -1327,6 +1406,7 @@ function vueTiers() {
         <div><label>Montant</label><input name="montant" type="number" inputmode="decimal" min="0" step="any" required></div>
       </div>
       <datalist id="categories-tiers">${cats.map((c) => `<option value="${esc(c)}">`).join('')}</datalist>
+      <label class="case"><input type="checkbox" name="attente"> En attente : pas encore reçu / pas encore payé</label>
       <button class="primaire" type="submit">Enregistrer</button>
     </form>
     <h3>Relevé</h3>
@@ -1336,7 +1416,10 @@ function vueTiers() {
       <button class="primaire" type="submit">Afficher le relevé</button></form>
     ${S.releve && S.releve.tiers === t.id ? releveTiers(t, S.releve.debut, S.releve.fin) : ''}
     <h3>Derniers mouvements</h3>
-    <div class="liste">${recents.map((m) => `<div class="element"><div><div class="titre">${esc(m.libelle)}</div><div class="sous">${jourCourt(m.date)}${m.categorie ? ' · ' + esc(m.categorie) : ''}${m.local ? ' · pas encore envoyé' : ''}</div></div><b class="${m.type === 'DEPOT' ? 'positif' : 'negatif'}">${m.type === 'DEPOT' ? '+' : '−'}${argent(m.montant)}</b></div>`).join('') || '<div class="vide">Aucun mouvement</div>'}</div>` : ''}
+    <div class="liste">${recents.map((m) => `<div class="element" ${m.statut === 'ANNULE' ? 'style="opacity:.55"' : ''}><div><div class="titre">${m.statut === 'ANNULE' ? '<s>' + esc(m.libelle) + '</s>' : esc(m.libelle)}</div>
+      <div class="sous">${joindre([jourCourt(m.date), m.categorie ? esc(m.categorie) : '', m.statut === 'ATTENTE' ? '<span class="etat EN_ATTENTE">en attente</span>' : '', m.statut === 'ANNULE' ? '<span class="etat ERREUR">annulée</span>' + (m.motif ? ' ' + esc(m.motif) : '') : '',
+        m.statut === 'CONFIRME' && m.montant_annonce !== '' && m.montant_annonce !== undefined && Math.abs(m.montant_annonce - m.montant) > 0.005 ? 'annoncé ' + argent(m.montant_annonce) : '', m.local ? 'pas encore envoyé' : ''])}</div></div>
+      <b class="${m.statut !== 'CONFIRME' && m.statut ? '' : m.type === 'DEPOT' ? 'positif' : 'negatif'}">${m.type === 'DEPOT' ? '+' : '−'}${argent(m.montant)}</b></div>`).join('') || '<div class="vide">Aucun mouvement</div>'}</div>` : ''}
     ${role() === 'admin' ? vueAdminTiers(liste) : ''}`;
 }
 
@@ -1345,12 +1428,179 @@ const jourLong = (iso) => new Date(iso).toLocaleDateString('fr-FR', { day: '2-di
 function calculReleve(t, debut, fin) {
   const d0 = new Date(debut + 'T00:00:00').getTime();
   const d1 = new Date(fin + 'T23:59:59').getTime();
-  const tous = mvtsTiers(t.id);
+  const tous = mvtsTiers(t.id).filter(confirme);
   const ouverture = tous.filter((m) => new Date(m.date).getTime() < d0).reduce((s, m) => s + signeTiers(m), 0);
   const periode = tous.filter((m) => { const x = new Date(m.date).getTime(); return x >= d0 && x <= d1; });
   const depots = periode.filter((m) => m.type === 'DEPOT').reduce((s, m) => s + m.montant, 0);
   const sorties = periode.filter((m) => m.type !== 'DEPOT').reduce((s, m) => s + m.montant, 0);
   return { ouverture, periode, depots, sorties, cloture: ouverture + depots - sorties };
+}
+
+
+
+// ---------- Ordres permanents (échéance le dernier jour de chaque mois) ----------
+const moisTexte = (d) => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+const moisPlus = (m, n) => { const d = new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1 + n, 1); return moisTexte(d); };
+const moisCourt = (m) => new Date(Number(m.slice(0, 4)), Number(m.slice(5, 7)) - 1, 1).toLocaleDateString('fr-FR', { month: 'short', year: 'numeric' });
+const ordresDe = (id) => S.ordresTiers.filter((o) => o.tiers_id === id);
+const ordreCouvre = (o, m) => o.statut === 'ACTIF' && m >= o.debut && (!o.fin || m <= o.fin) && (!o.derniere_echeance || m > o.derniere_echeance);
+const echeancesRestantes = (o) => { if (!o.fin) return null; let n = 0; for (let m = o.derniere_echeance ? moisPlus(o.derniere_echeance, 1) : o.debut; m <= o.fin && n < 240; m = moisPlus(m, 1)) n++; return n; };
+const prochaineEcheance = (o) => { const m = o.derniere_echeance ? moisPlus(o.derniere_echeance, 1) : o.debut; return o.fin && m > o.fin ? '' : m; };
+
+// Prévision : solde actuel + opérations en attente, puis les échéances des N prochaines fins de mois
+function previsionTiers(t) {
+  const n = Math.max(1, Number(S.parametresTiers.prevision_mois) || 3);
+  let solde = arr(t.solde + enAttenteTiers(t.id).reduce((x, m) => x + signeTiers(m), 0));
+  const depart = solde;
+  const ordres = ordresDe(t.id);
+  const mois = [];
+  for (let i = 0; i < n; i++) {
+    const m = moisPlus(moisTexte(new Date()), i);
+    const actifs = ordres.filter((o) => ordreCouvre(o, m));
+    const montant = arr(actifs.reduce((x, o) => x + (o.type === 'DEPOT' ? 1 : -1) * o.montant, 0));
+    solde = arr(solde + montant);
+    mois.push({ mois: m, nb: actifs.length, montant, solde });
+  }
+  const manque = mois.find((x) => x.solde < -0.005);
+  return { depart, mois, manque };
+}
+
+function blocPrevisionTiers(t) {
+  if (!ordresDe(t.id).some((o) => o.statut === 'ACTIF')) return '';
+  const p = previsionTiers(t);
+  const finissent = ordresDe(t.id).filter((o) => o.statut === 'ACTIF' && o.fin === moisTexte(new Date()));
+  return `<div class="carte">
+    <div class="titre">Prévision sur ${p.mois.length} mois</div>
+    ${p.manque ? `<div class="alerte" style="margin:6px 0">Solde insuffisant fin ${esc(moisCourt(p.manque.mois))} : il manquera ${argent(-p.manque.solde)}. Demandez un dépôt à ${esc(t.nom)}.</div>` : ''}
+    ${finissent.map((o) => `<div class="mini" style="color:var(--orange)">⏰ « ${esc(o.libelle)} » se termine ce mois-ci : à renouveler ?</div>`).join('')}
+    <table class="tableau" style="margin-top:6px"><tr><td>Solde avec les opérations en attente</td><td>${argent(p.depart)}</td></tr>
+      ${p.mois.map((x) => `<tr><td>Fin ${esc(moisCourt(x.mois))}${x.nb ? ` <span class="mini">(${x.nb} ordre${x.nb > 1 ? 's' : ''} : ${x.montant > 0 ? '+' : '−'}${argent(Math.abs(x.montant))})</span>` : ''}</td><td class="${x.solde < 0 ? 'negatif' : ''}">${argent(x.solde)}</td></tr>`).join('')}</table>
+  </div>`;
+}
+
+function blocOrdresTiers(t) {
+  const ordres = ordresDe(t.id);
+  const statut = { ACTIF: '', SUSPENDU: '<span class="etat EN_ATTENTE">suspendu</span>', TERMINE: '<span class="etat A_LIVRER">terminé</span>' };
+  const cats = [...new Set(S.tiersMouvements.map((m) => m.categorie).filter(Boolean))];
+  return `<h3>Ordres permanents (fin de mois)</h3>
+    <div class="liste">${ordres.map((o) => {
+      const reste = echeancesRestantes(o);
+      const proch = o.statut === 'ACTIF' ? prochaineEcheance(o) : '';
+      const edit = S.ordreEdit === o.id;
+      return `<div class="element" style="display:block">
+        <div style="display:flex;justify-content:space-between;gap:8px"><div><div class="titre">${esc(o.libelle)} ${statut[o.statut] || ''}</div>
+          <div class="sous">${joindre(['chaque fin de mois', 'de ' + moisCourt(o.debut) + (o.fin ? ' à ' + moisCourt(o.fin) : ' · sans fin'), proch ? 'prochaine : fin ' + moisCourt(proch) : '', reste !== null && o.statut !== 'TERMINE' ? reste + ' échéance' + (reste > 1 ? 's' : '') + ' restante' + (reste > 1 ? 's' : '') : '', o.local ? 'pas encore envoyé' : ''])}</div></div>
+          <b class="${o.type === 'DEPOT' ? 'positif' : 'negatif'}">${o.type === 'DEPOT' ? '+' : '−'}${argent(o.montant)}</b></div>
+        ${o.statut === 'TERMINE' || o.local ? '' : edit ? `<form id="form-ordre-modifier" data-id="${esc(o.id)}" style="margin-top:8px"><div class="grille2">
+            <div><label>Nouveau montant (mois suivants)</label><input name="montant" type="number" inputmode="decimal" min="0" step="any" value="${o.montant}" required></div>
+            <div><label>Jusqu'à (vide = sans fin)</label><input name="fin" type="month" value="${esc(o.fin)}"></div></div>
+            <div class="actions"><button class="petit" type="button" data-action="ordre-fermer">Retour</button><button class="petit ok" type="submit">Enregistrer</button></div></form>`
+          : `<div class="actions" style="margin-top:6px"><button class="petit" data-action="ordre-modifier" data-id="${esc(o.id)}">Modifier</button>
+            <button class="petit" data-action="ordre-${o.statut === 'SUSPENDU' ? 'reprendre' : 'suspendre'}" data-id="${esc(o.id)}">${o.statut === 'SUSPENDU' ? 'Reprendre' : 'Suspendre'}</button>
+            <button class="petit danger" data-action="ordre-arreter" data-id="${esc(o.id)}">Arrêter</button></div>`}
+      </div>`;
+    }).join('') || '<div class="vide">Aucun ordre permanent</div>'}</div>
+    ${S.ordreForm ? `<form id="form-ordre" class="carte" style="margin-top:8px">
+      <div class="grille2">
+        <div><label>Opération</label><select name="type"><option value="DEPENSE">Dépense pour le tiers</option><option value="DEPOT">Dépôt du tiers</option></select></div>
+        <div><label>Montant chaque mois</label><input name="montant" type="number" inputmode="decimal" min="0" step="any" required></div>
+      </div>
+      <input name="libelle" placeholder="Libellé (ex. Virement femme Sergys)" required>
+      <input name="categorie" list="categories-tiers" placeholder="Catégorie (ex. Virement permanent)">
+      <datalist id="categories-tiers">${cats.map((c) => `<option value="${esc(c)}">`).join('')}</datalist>
+      <div class="grille2">
+        <div><label>Premier mois</label><input name="debut" type="month" value="${moisTexte(new Date())}" required></div>
+        <div><label>Dernier mois (vide = sans fin)</label><input name="fin" type="month"></div>
+      </div>
+      <p class="mini">Chaque dernier jour du mois, l'échéance est créée « en attente » : vous la confirmez quand le virement est fait.</p>
+      <div class="actions"><button class="petit" type="button" data-action="ordre-nouveau">Fermer</button><button class="primaire" type="submit">Créer l'ordre</button></div>
+    </form>` : `<div class="actions"><button class="ok" data-action="ordre-nouveau">+ Nouvel ordre permanent</button></div>`}`;
+}
+
+// ---------- Alertes des comptes tiers : pastille sur l'onglet et notifications du téléphone ----------
+function alertesTiers() {
+  const a = [];
+  if (!S.tiers.length) return a;
+  const moisCourant = moisTexte(new Date());
+  S.tiers.filter((t) => t.actif !== false).forEach((t) => {
+    const ech = enAttenteTiers(t.id).filter((m) => String(m.id).startsWith('ORD-') && new Date(m.date).getTime() <= Date.now());
+    if (ech.length) a.push({ cle: 'ech-' + ech.map((m) => m.id).sort().join(','), titre: 'Échéance à confirmer · ' + t.nom, texte: ech.map((m) => m.libelle + ' : ' + argent(m.montant)).join(' ; ') });
+    const retard = enAttenteTiers(t.id).filter(enRetardTiers);
+    if (retard.length) a.push({ cle: 'ret-' + t.id + '-' + retard.length, titre: 'En attente depuis trop longtemps · ' + t.nom, texte: retard.length + ' opération(s) en attente depuis plus de ' + S.parametresTiers.alerte_jours + ' jours' });
+    const p = previsionTiers(t);
+    if (p.manque && ordresDe(t.id).some((o) => o.statut === 'ACTIF')) a.push({ cle: 'ins-' + t.id + '-' + p.manque.mois, titre: 'Solde insuffisant · ' + t.nom, texte: 'Fin ' + moisCourt(p.manque.mois) + ' : il manquera ' + argent(-p.manque.solde) + '. Demandez un dépôt.' });
+    ordresDe(t.id).filter((o) => o.statut === 'ACTIF' && o.fin === moisCourant).forEach((o) => a.push({ cle: 'fin-' + o.id + '-' + moisCourant, titre: 'Ordre qui se termine · ' + t.nom, texte: '« ' + o.libelle + ' » se termine ce mois-ci : à renouveler ?' }));
+  });
+  return a;
+}
+
+async function notifierTiers() {
+  const a = alertesTiers();
+  majPastilleTiers(a.length);
+  if (!('Notification' in window) || Notification.permission !== 'granted' || !('serviceWorker' in navigator)) return;
+  const nouvelles = a.filter((x) => !S.notifies.includes(x.cle));
+  if (!nouvelles.length) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    for (const x of nouvelles) await reg.showNotification(x.titre, { body: x.texte, tag: x.cle, icon: 'icon-192.png', badge: 'icon-192.png' });
+    S.notifies = S.notifies.concat(nouvelles.map((x) => x.cle)).slice(-300);
+    await idb.put('kv', S.notifies, 'notifies');
+  } catch (e) { /* notifications non disponibles sur ce téléphone */ }
+}
+
+function majPastilleTiers(n) {
+  document.querySelectorAll('[data-vue=tiers]').forEach((b) => {
+    let p = b.querySelector('.compteur-alerte');
+    if (!n) { if (p) p.remove(); return; }
+    if (!p) { p = document.createElement('span'); p.className = 'compteur-alerte'; b.appendChild(p); }
+    p.textContent = n > 9 ? '9+' : String(n);
+  });
+}
+
+function carteNotifications() {
+  if (!S.tiers.length) return '';
+  const ok = 'Notification' in window;
+  const etat = !ok ? 'non disponibles sur ce navigateur' : Notification.permission === 'granted' ? 'activées ✔' : Notification.permission === 'denied' ? 'bloquées (à autoriser dans les réglages du téléphone)' : 'désactivées';
+  return `<h3>Notifications</h3><div class="carte">
+    <div>Alertes des comptes tiers : <b>${etat}</b></div>
+    <div class="mini" style="margin:4px 0 8px">Échéances à confirmer, solde insuffisant, ordre qui se termine, opération en attente trop longtemps. Elles arrivent quand l'application est ouverte ou se synchronise ; la pastille rouge sur l'onglet Comptes les compte.</div>
+    ${ok && Notification.permission === 'default' ? '<button class="ok" data-action="activer-notifications">Activer les notifications</button>' : ''}
+    ${alertesTiers().map((x) => `<div class="alerte" style="margin-top:6px"><b>${esc(x.titre)}</b><br>${esc(x.texte)}</div>`).join('')}
+  </div>`;
+}
+
+// Opérations en attente annoncées au plus tard à la fin du relevé
+const attenteReleve = (t, fin) => enAttenteTiers(t.id).filter((m) => new Date(m.date_annonce || m.date).getTime() <= new Date(fin + 'T23:59:59').getTime());
+
+function blocAttenteTiers(t) {
+  const att = enAttenteTiers(t.id);
+  if (!att.length) return '';
+  const prev = arr(t.solde + att.reduce((x, m) => x + signeTiers(m), 0));
+  const A = S.tiersAction;
+  return `<div class="carte">
+    <div class="titre">En attente (${att.length}) · pas encore dans le solde</div>
+    <div class="liste" style="margin-top:6px">${att.map((m) => {
+      const j = joursAttente(m);
+      const ouvert = A && A.id === m.id;
+      return `<div class="element" style="display:block">
+        <div style="display:flex;justify-content:space-between;gap:8px"><div><div class="titre">${esc(m.libelle)}</div>
+          <div class="sous">${joindre([(m.type === 'DEPOT' ? 'dépôt annoncé le ' : 'dépense prévue le ') + jourCourt(m.date_annonce || m.date), m.categorie ? esc(m.categorie) : '',
+            enRetardTiers(m) ? `<span class="etat ERREUR">depuis ${j} jours</span>` : j > 0 ? `depuis ${j} jour${j > 1 ? 's' : ''}` : '', m.local ? 'pas encore envoyé' : ''])}</div></div>
+          <b>${m.type === 'DEPOT' ? '+' : '−'}${argent(m.montant)}</b></div>
+        ${m.local ? '' : ouvert && A.action === 'CONFIRMER' ? `<form id="form-tiers-confirmer" data-id="${esc(m.id)}" style="margin-top:8px">
+            <div class="grille2"><div><label>Date réelle</label><input name="date" type="date" value="${aujourdhui()}" required></div>
+            <div><label>Montant réel</label><input name="montant" type="number" inputmode="decimal" min="0" step="any" value="${m.montant}" required></div></div>
+            <input name="motif" placeholder="Note (ex. frais de transfert déduits)">
+            <div class="actions"><button class="petit" type="button" data-action="tiers-fermer">Retour</button><button class="petit ok" type="submit">Confirmer</button></div></form>`
+          : ouvert && A.action === 'ANNULER' ? `<form id="form-tiers-annuler" data-id="${esc(m.id)}" style="margin-top:8px">
+            <input name="motif" placeholder="Pourquoi ? (ex. transfert annulé par l'expéditeur)" required>
+            <div class="actions"><button class="petit" type="button" data-action="tiers-fermer">Retour</button><button class="petit danger" type="submit">Annuler l'opération</button></div></form>`
+          : `<div class="actions" style="margin-top:6px"><button class="petit ok" data-action="tiers-confirmer" data-id="${esc(m.id)}">✔ Confirmer</button><button class="petit" data-action="tiers-annuler" data-id="${esc(m.id)}">Annuler</button></div>`}
+      </div>`;
+    }).join('')}</div>
+    <table class="tableau" style="margin-top:6px"><tr><td>Solde actuel</td><td>${argent(t.solde)}</td></tr>
+      <tr class="fort"><td>Solde après les opérations en attente</td><td class="${prev < 0 ? 'negatif' : ''}">${argent(prev)}</td></tr></table>
+  </div>`;
 }
 
 function releveTiers(t, debut, fin) {
@@ -1371,6 +1621,15 @@ function releveTiers(t, debut, fin) {
       <tr><td>− Dépenses${r.periode.some((m) => m.type === 'FRAIS') ? ' et frais' : ''}</td><td>${argent(r.sorties)}</td></tr>
       <tr class="fort"><td>Solde de clôture</td><td>${argent(r.cloture)}</td></tr>
     </table>
+    ${attenteReleve(t, fin).length ? `<div class="titre" style="margin-top:12px">Opérations en attente (pas encore comptées)</div>
+    <table class="tableau tb releve-table" style="margin-top:6px">
+      <tr><th>Annoncée</th><th>Libellé</th><th>Dépôt</th><th>Dépense</th><th></th></tr>
+      ${attenteReleve(t, fin).map((m) => `<tr><td>${jourCourt(m.date_annonce || m.date)}</td><td>${esc(m.libelle)}</td><td>${m.type === 'DEPOT' ? compact(m.montant) : ''}</td><td>${m.type !== 'DEPOT' ? compact(m.montant) : ''}</td><td></td></tr>`).join('')}
+    </table>
+    <table class="tableau" style="margin-top:6px"><tr class="fort"><td>Solde après les opérations en attente</td><td>${argent(r.cloture + attenteReleve(t, fin).reduce((x, m) => x + signeTiers(m), 0))}</td></tr></table>` : ''}
+    ${previsionTiers(t).mois.some((x) => x.nb) ? `<div class="titre" style="margin-top:12px">Échéances à venir (ordres permanents)</div>
+    <table class="tableau tb releve-table" style="margin-top:6px"><tr><th>Fin de mois</th><th>Ordres</th><th>Montant</th><th>Solde prévu</th></tr>
+      ${previsionTiers(t).mois.map((x) => `<tr><td>${esc(moisCourt(x.mois))}</td><td>${x.nb}</td><td>${x.montant ? compact(x.montant) : '—'}</td><td>${compact(x.solde)}</td></tr>`).join('')}</table>` : ''}
     <div class="actions no-print"><button data-action="imprimer-releve">🖨 Imprimer / PDF</button><button class="ok" data-action="whatsapp-releve">WhatsApp</button></div>
   </div>`;
 }
@@ -1380,11 +1639,19 @@ function texteReleve(t, debut, fin) {
   const lignes = r.periode.map((m) => `${jourCourt(m.date)} ${m.type === 'DEPOT' ? '+' : '-'}${argent(m.montant)} ${m.libelle}`);
   return [`Relevé de compte – ${t.nom}`, `Du ${jourLong(debut)} au ${jourLong(fin)}`, '',
     `Solde d'ouverture : ${argent(r.ouverture)}`, `Dépôts : +${argent(r.depots)}`, `Dépenses : -${argent(r.sorties)}`, `Solde de clôture : ${argent(r.cloture)}`,
-    '', 'Détail :'].concat(lignes).join('\n');
+    '', 'Détail :'].concat(lignes)
+    .concat(attenteReleve(t, fin).length ? ['', 'En attente (pas encore compté) :'].concat(attenteReleve(t, fin).map((m) => `${jourCourt(m.date_annonce || m.date)} ${m.type === 'DEPOT' ? '+' : '-'}${argent(m.montant)} ${m.libelle}`))
+      .concat([`Solde après les opérations en attente : ${argent(r.cloture + attenteReleve(t, fin).reduce((x, m) => x + signeTiers(m), 0))}`]) : [])
+    .concat(previsionTiers(t).mois.some((x) => x.nb) ? ['', 'Échéances à venir (ordres permanents) :'].concat(previsionTiers(t).mois.map((x) => `Fin ${moisCourt(x.mois)} : ${x.montant ? (x.montant > 0 ? '+' : '-') + argent(Math.abs(x.montant)) : '—'} → solde prévu ${argent(x.solde)}`)) : []).join('\n');
 }
 
 function vueAdminTiers(liste) {
   return `<h3>Gérer les tiers (admin)</h3>
+    <form id="form-param-tiers" class="carte"><div class="grille2">
+      <div><label>Alerte « en attente » après (jours)</label><input name="alerte_jours" type="number" inputmode="numeric" min="0" max="365" step="1" value="${esc(S.parametresTiers.alerte_jours)}"></div>
+      <div><label>Prévision (mois)</label><input name="prevision_mois" type="number" inputmode="numeric" min="1" max="12" step="1" value="${esc(S.parametresTiers.prevision_mois || 3)}"></div></div>
+      <button class="petit" type="submit">Enregistrer</button>
+      <div class="mini">Alerte : 0 = pas d'alerte ; elle apparaît sur l'opération, dans le tableau de bord et en notification. Prévision : nombre de fins de mois affichées (1 à 12).</div></form>
     <div class="liste">${liste.map((x) => `<div class="element"><div><div class="titre">${esc(x.nom)} ${x.actif === false ? '<span class="etat ERREUR">inactif</span>' : ''}</div><div class="sous">${esc(x.telephone || 'sans téléphone')} · frais : ${x.frais_mode === 'AUCUN' || !x.frais_valeur ? 'aucun' : x.frais_mode === 'FIXE' ? argent(x.frais_valeur) + ' / dépense' : qte(x.frais_valeur) + ' %'}</div></div></div>`).join('')}</div>
     <form id="form-tiers" class="carte" style="margin-top:8px">
       <div class="titre" style="margin-bottom:6px">Nouveau tiers, ou modifier (même nom)</div>
@@ -1529,7 +1796,7 @@ function majListeStock() {
     .sort((a, b) => String(a.designation).localeCompare(String(b.designation), 'fr'));
   zone.innerHTML = liste.length ? liste.map((a) => {
     const s = stockDe(a.id, f);
-    const details = estGaz(a) ? [esc(a.marque || a.reference), 'recharge ' + argent(s.prix_vente), 'bouteille neuve ' + argent(s.prix_bouteille)] : [esc(a.reference), 'vente ' + argent(s.prix_vente)];
+    const details = estGaz(a) ? [esc(a.marque || a.reference || ''), 'recharge ' + argent(s.prix_vente), 'bouteille neuve ' + argent(s.prix_bouteille)] : [esc(a.reference), 'vente ' + argent(s.prix_vente)];
     if (gestion() && stockable(a)) details.push((estGaz(a) ? 'coût recharge ' : 'coût moyen ') + argent(s.cump), 'valeur ' + argent(Math.max(s.quantite, 0) * (s.cump || 0) + (estGaz(a) ? (Math.max(s.quantite, 0) + Math.max(s.vides || 0, 0)) * (s.valeur_emballage || 0) : 0)));
     const edition = S.editPrix === a.id ? `
       <form class="carte" id="form-prix" data-article="${esc(a.id)}" style="margin:6px 0 4px">
@@ -1542,7 +1809,7 @@ function majListeStock() {
       </form>` : '';
     return `<div>
       <div class="element"${gestion() ? ` data-action="editer-prix" data-id="${esc(a.id)}" style="cursor:pointer"` : ''}>
-        <div><div class="titre">${esc(a.designation)}${stockable(a) ? '' : '<span class="tag">service</span>'}</div><div class="sous">${details.join(' · ')}</div></div>
+        <div><div class="titre">${esc(a.designation)}</div><div class="sous">${joindre(details)}</div></div>
         ${badgeStock(a, f)}
       </div>${edition}</div>`;
   }).join('') : `<div class="vide">Aucun article dans cette filiale${gestion() ? '<br>Ajoutez-en depuis l\'onglet « + Du catalogue »' : ''}</div>`;
@@ -1647,9 +1914,9 @@ function majTransfert() {
     const det = a.article_detail_id ? article(a.article_detail_id) : null;
     const s = stockDe(a.id) || { quantite: 0 };
     return `<div class="ligne-panier">
-      <div><div class="titre">${esc(a.designation)}</div><div class="sous">en stock : ${qte(s.quantite)} ${esc(a.unite)}</div>
+      <div><div class="titre">${esc(a.designation)}</div><div class="sous">en stock : ${quantiteUnite(s.quantite, a.unite)}</div>
         ${det ? `<label class="case" style="margin:6px 0 0"><input type="checkbox" data-champ="trf-conv" data-i="${i}" ${l.convertir ? 'checked' : ''}> Convertir en ${esc(det.designation)} (× ${qte(a.facteur_detail)})</label>
-        <div class="mini" id="conv-${i}">${l.convertir ? '→ ' + qte(l.quantite * a.facteur_detail) + ' ' + esc(det.unite) : ''}</div>` : ''}
+        <div class="mini" id="conv-${i}">${l.convertir ? '→ ' + quantiteUnite(l.quantite * a.facteur_detail, det.unite) : ''}</div>` : ''}
         ${l.quantite > s.quantite ? '<div class="alerte">Plus que le stock connu</div>' : ''}</div>
       <div class="qte">${champNombre('qte-trf', i, l.quantite)}<button class="petit danger" data-action="retirer-trf" data-i="${i}">✕</button></div>
     </div>`;
@@ -1982,7 +2249,9 @@ function vuePlus() {
       <div class="sous">${dateCourte(o.date)}${o.data.filiale_id ? ' · ' + esc(nomFiliale(o.data.filiale_id)) : ''}${o.data.total ? ' · ' + argent(o.data.total) : o.data.montant ? ' · ' + argent(o.data.montant) : ''}</div>
       ${o.erreur ? `<div class="alerte">${esc(o.erreur)}</div>` : ''}</div>
       ${o.statut === 'ERREUR' ? `<button class="petit danger" data-action="suppr-op" data-guid="${esc(o.guid)}">Supprimer</button>` : ''}</div>`;
+  const autres = S.autresVues || [];
   return `${S.bulletin && role() !== 'admin' ? bulletin(S.bulletin) : ''}
+    ${autres.length ? `<div class="raccourcis">${autres.map((v) => `<button data-vue="${v}">${icone(v)}<span>${VUES[v].nom}</span></button>`).join('')}</div>` : ''}
     <h2>${esc(u.nom)} <span class="badge">${esc(u.role)}</span></h2>
     <h3>Synchronisation</h3>
     <div class="carte">
@@ -1995,10 +2264,11 @@ function vuePlus() {
     <h3>Changer mon mot de passe</h3>
     <form id="form-mdp" class="carte">
       <input name="ancien" type="password" placeholder="Mot de passe actuel" autocomplete="current-password" required>
-      <input name="nouveau" type="password" placeholder="Nouveau mot de passe (6 caractères min.)" autocomplete="new-password" minlength="6" required>
+      <input name="nouveau" type="password" placeholder="Nouveau mot de passe (8 caractères min.)" autocomplete="new-password" minlength="8" required>
       <input name="confirmation" type="password" placeholder="Confirmer le nouveau mot de passe" autocomplete="new-password" required>
       <button class="primaire" type="submit">Changer le mot de passe</button>
     </form>
+    ${carteNotifications()}
     ${role() !== 'admin' ? vueMesEcarts() : ''}
     ${role() === 'admin' ? vueAdminFiliales() + vueAdminUtilisateurs() : ''}
     <h3>Session</h3>
@@ -2037,7 +2307,7 @@ function vueAdminUtilisateurs() {
         <div class="mini">L'admin voit toujours tout le groupe : pas besoin de cocher.</div></div>
       <label>Salaire mensuel de base (pour la fiche de paie)</label>
       <input name="salaire" type="number" inputmode="decimal" min="0" step="any" value="${e && e.salaire ? esc(e.salaire) : ''}" placeholder="ex. 50000">
-      <input name="password" type="password" autocomplete="new-password" placeholder="${e ? 'Nouveau mot de passe (laisser vide pour ne pas changer)' : 'Mot de passe (6 caractères min.)'}" ${e ? '' : 'required minlength="6"'}>
+      <input name="password" type="password" autocomplete="new-password" placeholder="${e ? 'Nouveau mot de passe (laisser vide pour ne pas changer)' : 'Mot de passe (8 caractères min.)'}" minlength="8" ${e ? '' : 'required'}>
       ${e ? `<label class="case"><input type="checkbox" name="actif" ${e.actif ? 'checked' : ''}> Compte actif</label>` : ''}
       <button class="primaire" type="submit">${e ? 'Enregistrer' : 'Créer le compte'}</button>
       ${e ? '<div class="actions"><button type="button" data-action="annuler-edition">Annuler</button></div>' : ''}
@@ -2123,6 +2393,27 @@ document.addEventListener('click', async (ev) => {
     case 'fermer-bulletin': S.bulletin = null; rafraichirVue(true); break;
     case 'whatsapp-bulletin': if (S.bulletin) window.open('https://wa.me/?text=' + encodeURIComponent(texteBulletin(S.bulletin)), '_blank'); break;
     case 'annuler-fiche': await bloquer(() => annulerFiche(el.dataset.id)); break;
+    case 'tiers-confirmer': case 'tiers-annuler': S.tiersAction = { id: el.dataset.id, action: el.dataset.action === 'tiers-confirmer' ? 'CONFIRMER' : 'ANNULER' }; rafraichirVue(true); break;
+    case 'tiers-fermer': S.tiersAction = null; rafraichirVue(true); break;
+    case 'ordre-nouveau': S.ordreForm = !S.ordreForm; rafraichirVue(true); break;
+    case 'ordre-modifier': S.ordreEdit = el.dataset.id; rafraichirVue(true); break;
+    case 'ordre-fermer': S.ordreEdit = ''; rafraichirVue(true); break;
+    case 'ordre-suspendre': case 'ordre-reprendre': case 'ordre-arreter': {
+      const o = S.ordresTiers.find((x) => x.id === el.dataset.id);
+      if (!o) break;
+      const act = { 'ordre-suspendre': 'SUSPENDRE', 'ordre-reprendre': 'REPRENDRE', 'ordre-arreter': 'ARRETER' }[el.dataset.action];
+      if (act === 'ARRETER' && !window.confirm(`Arrêter l'ordre « ${o.libelle} » ?\nAucune nouvelle échéance ne sera créée. Les échéances déjà créées restent à confirmer ou annuler.`)) break;
+      if (act === 'REPRENDRE' && !window.confirm('Reprendre cet ordre ?\nLes fins de mois passées pendant la suspension ne seront pas rattrapées.')) break;
+      await mettreEnFile('ORDRE_TIERS', { action: act, ordre_id: o.id });
+      toast({ SUSPENDRE: 'Ordre suspendu', REPRENDRE: 'Ordre repris ✔', ARRETER: 'Ordre arrêté' }[act]);
+      rafraichirVue(true);
+      break;
+    }
+    case 'activer-notifications':
+      try { await Notification.requestPermission(); } catch (e) { /* refusé */ }
+      if (Notification.permission === 'granted') { toast('Notifications activées ✔'); S.notifies = []; await notifierTiers(); }
+      rafraichirVue(true);
+      break;
     case 'voir-vente': { const z = document.getElementById('art-' + el.dataset.id); if (z) z.hidden = !z.hidden; break; }
     case 'valider-achat': await bloquer(() => validerAchat(el.dataset.id, el.dataset.decision)); break;
     case 'imprimer-releve': window.print(); break;
@@ -2213,7 +2504,7 @@ document.addEventListener('input', (ev) => {
     case 'qte-trf': if (S.trf.lignes[i]) {
       S.trf.lignes[i].quantite = v;
       const a = article(S.trf.lignes[i].article_id); const z = $('#conv-' + i);
-      if (z && S.trf.lignes[i].convertir) z.textContent = '→ ' + qte(v * a.facteur_detail) + ' ' + ((article(a.article_detail_id) || {}).unite || '');
+      if (z && S.trf.lignes[i].convertir) z.innerHTML = '→ ' + quantiteUnite(v * a.facteur_detail, (article(a.article_detail_id) || {}).unite);
     } break;
   }
 });
@@ -2245,7 +2536,7 @@ document.addEventListener('change', async (ev) => {
     const a = article(t.value);
     $('#inv-vides').hidden = !estGaz(a);
     $('#inv-libelle-q').textContent = estGaz(a) ? '(bouteilles pleines)' : '';
-    $('#inv-theorique').textContent = s ? 'Stock selon l\'application : ' + qte(s.quantite) + ' ' + ((a || {}).unite || '') + (estGaz(a) ? ' pleines · ' + qte(s.vides || 0) + ' vides' : '') : '';
+    $('#inv-theorique').textContent = s ? 'Stock selon l\'application : ' + quantiteUnite(s.quantite, (a || {}).unite).replace(/<[^>]+>/g, '') + (estGaz(a) ? ' pleines · ' + qte(s.vides || 0) + ' vides' : '') : '';
   }
   if (t.dataset.champ === 'compte-actif') {
     try { await apiConnecte({ action: 'saveCompteMM', data: { id: t.dataset.id, nom: t.dataset.nom, actif: t.checked } }); toast(t.checked ? 'Compte visible au caissier ✔' : 'Compte retiré de la liste ✔'); await synchroniser(); }
@@ -2315,9 +2606,49 @@ document.addEventListener('submit', async (ev) => {
     case 'form-tiers-mvt': {
       const montant = nombre(fd.get('montant'));
       if (!(montant > 0) || !fd.get('libelle').trim()) { toast('Libellé et montant obligatoires', true); return; }
-      await mettreEnFile('TIERS_MVT', { id: nouvelId('TM'), tiers_id: S.tiersChoisi, type: fd.get('type'), date: fd.get('date'), libelle: fd.get('libelle').trim(), categorie: fd.get('categorie').trim(), montant });
-      toast((fd.get('type') === 'DEPOT' ? 'Dépôt' : 'Dépense') + ' enregistré(e) ✔');
+      const attente = fd.get('attente') === 'on';
+      await mettreEnFile('TIERS_MVT', { id: nouvelId('TM'), tiers_id: S.tiersChoisi, type: fd.get('type'), date: fd.get('date'), libelle: fd.get('libelle').trim(), categorie: fd.get('categorie').trim(), montant, attente });
+      toast((fd.get('type') === 'DEPOT' ? 'Dépôt' : 'Dépense') + (attente ? ' mis(e) en attente ✔ (pas compté dans le solde)' : ' enregistré(e) ✔'));
       rafraichirVue(true);
+      break;
+    }
+    case 'form-tiers-confirmer': case 'form-tiers-annuler': {
+      const m = S.tiersMouvements.find((x) => x.id === f.dataset.id);
+      if (!m) return;
+      const annuler = f.id === 'form-tiers-annuler';
+      const montant = annuler ? m.montant : nombre(fd.get('montant'));
+      if (!annuler && !(montant > 0)) { toast('Montant invalide', true); return; }
+      await mettreEnFile('TIERS_CONFIRMER', annuler ? { mvt_id: m.id, action: 'ANNULER', motif: fd.get('motif').trim() }
+        : { mvt_id: m.id, action: 'CONFIRMER', date: fd.get('date'), montant, motif: fd.get('motif').trim() });
+      S.tiersAction = null;
+      toast(annuler ? 'Opération annulée' : 'Opération confirmée ✔ ' + argent(montant) + ' · comptée dans le solde');
+      rafraichirVue(true);
+      break;
+    }
+    case 'form-ordre': {
+      const montant = nombre(fd.get('montant'));
+      const debut = fd.get('debut'), fin = fd.get('fin') || '';
+      if (!(montant > 0) || !fd.get('libelle').trim()) { toast('Libellé et montant obligatoires', true); return; }
+      if (fin && fin < debut) { toast('Le dernier mois doit être après le premier', true); return; }
+      await mettreEnFile('ORDRE_TIERS', { action: 'CREER', id: nouvelId('OR'), tiers_id: S.tiersChoisi, type: fd.get('type'), libelle: fd.get('libelle').trim(), categorie: fd.get('categorie').trim(), montant, debut, fin });
+      S.ordreForm = false;
+      toast('Ordre permanent créé ✔ échéance chaque fin de mois');
+      rafraichirVue(true);
+      break;
+    }
+    case 'form-ordre-modifier': {
+      const montant = nombre(fd.get('montant'));
+      if (!(montant > 0)) { toast('Montant invalide', true); return; }
+      await mettreEnFile('ORDRE_TIERS', { action: 'MODIFIER', ordre_id: f.dataset.id, montant, fin: fd.get('fin') || '' });
+      S.ordreEdit = '';
+      toast('Ordre modifié ✔ (pour les mois suivants)');
+      rafraichirVue(true);
+      break;
+    }
+    case 'form-param-tiers': {
+      const j = nombre(fd.get('alerte_jours'));
+      try { await apiConnecte({ action: 'saveParametresTiers', data: { alerte_jours: j, prevision_mois: nombre(fd.get('prevision_mois')) } }); toast('Réglage enregistré ✔'); await synchroniser(); }
+      catch (e) { toast(messageReseau(e), true); }
       break;
     }
     case 'form-releve':

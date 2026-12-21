@@ -1,6 +1,6 @@
 // Service worker : garde l'application sur le téléphone pour qu'elle s'ouvre sans réseau.
 // Après une modification des fichiers, augmentez le numéro de version.
-const VERSION = 'gestion-stock-v4';
+const VERSION = 'gestion-stock-v8';
 const FICHIERS = ['./', './index.html', './app.js', './config.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -31,4 +31,13 @@ self.addEventListener('fetch', (e) => {
       return rep || (req.mode === 'navigate' ? cache.match('./index.html') : Response.error());
     })
   );
+});
+
+// Toucher une notification ouvre (ou remet devant) l'application
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((liste) => {
+    for (const c of liste) if ('focus' in c) return c.focus();
+    return self.clients.openWindow ? self.clients.openWindow('./') : undefined;
+  }));
 });
